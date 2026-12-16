@@ -56,6 +56,19 @@ def test_cpp_runner_build_and_run_with_mocked_subprocess(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="No C\\+\\+20 compiler"):
         cpp_module.build_cpp_runner(build_dir=tmp_path / "missing")
 
+    # Exercise CUDA_PATH fallback lookup for NVRTC without touching the system environment.
+    monkeypatch.setenv("CUDA_PATH", str(tmp_path / "cuda"))
+    if cpp_module.sys.platform == "win32":
+        nvrtc_bin = tmp_path / "cuda" / "bin"
+        nvrtc_bin.mkdir(parents=True)
+        (nvrtc_bin / "nvrtc64_120_0.dll").write_bytes(b"")
+    else:
+        nvrtc_lib = tmp_path / "cuda" / "lib64"
+        nvrtc_lib.mkdir(parents=True)
+        (nvrtc_lib / "libnvrtc.so.12").write_bytes(b"")
+    monkeypatch.setattr(cpp_module.sys, "prefix", str(tmp_path / "empty_venv"))
+    assert cpp_module.find_nvrtc_library() is not None
+
     fake_exe = (
         tmp_path
         / "build"
@@ -92,6 +105,12 @@ def test_cpp_runner_build_and_run_with_mocked_subprocess(monkeypatch, tmp_path):
 
 @pytest.mark.cuda
 def test_cpp_runner_executes_mlp_on_gpu_and_matches_numpy(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
     if find_cxx_compiler() is None or find_nvrtc_library() is None:
         pytest.skip("C++20 compiler or NVRTC shared library unavailable")
 

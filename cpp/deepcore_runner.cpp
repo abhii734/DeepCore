@@ -135,6 +135,9 @@ struct CudaApi {
     if (!nvrtc_lib) {
       nvrtc_lib = load_lib("libnvrtc.so");
     }
+    if (!nvrtc_lib) {
+      nvrtc_lib = load_lib("libnvrtc.so.12");
+    }
 #endif
     if (!nvrtc_lib) {
       throw std::runtime_error("Could not load NVRTC shared library");

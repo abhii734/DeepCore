@@ -175,7 +175,7 @@ def find_cxx_compiler() -> str | None:
 
 
 def find_nvrtc_library() -> Path | None:
-    """Locate the NVRTC shared library inside the active Python environment or PATH."""
+    """Locate the NVRTC shared library inside the active Python environment, CUDA_PATH, or PATH."""
 
     if sys.platform == "win32":
         lib_name = "nvrtc64_120_0.dll"
@@ -184,6 +184,11 @@ def find_nvrtc_library() -> Path | None:
         )
         if venv_candidate.is_file():
             return venv_candidate
+        cuda_path = os.environ.get("CUDA_PATH")
+        if cuda_path:
+            matches = sorted((Path(cuda_path) / "bin").glob("nvrtc64_*.dll"))
+            if matches:
+                return matches[-1]
     else:
         lib_name = "libnvrtc.so"
         matches = sorted(
@@ -191,6 +196,11 @@ def find_nvrtc_library() -> Path | None:
         )
         if matches:
             return matches[0]
+        cuda_path = os.environ.get("CUDA_PATH")
+        if cuda_path:
+            matches = sorted((Path(cuda_path) / "lib64").glob("libnvrtc.so*"))
+            if matches:
+                return matches[0]
     found = shutil.which(lib_name)
     return Path(found) if found is not None else None
 
