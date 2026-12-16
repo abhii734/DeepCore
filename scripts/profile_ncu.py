@@ -6,6 +6,22 @@ import argparse
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+
+def _find_ncu() -> str | None:
+    found = shutil.which("ncu")
+    if found is not None:
+        return found
+    if sys.platform == "win32":
+        root = Path("C:/Program Files/NVIDIA Corporation")
+        if root.exists():
+            matches = sorted(root.glob("Nsight Compute */target/windows-desktop-win7-x64/ncu.exe"))
+            if not matches:
+                matches = sorted(root.glob("Nsight Compute */ncu.bat"))
+            if matches:
+                return str(matches[-1])
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", help="optional .ncu-rep output path")
     args = parser.parse_args(argv)
 
-    ncu = shutil.which("ncu")
+    ncu = _find_ncu()
     if ncu is None:
         print(
             "Nsight Compute (ncu) was not found on PATH. Install NVIDIA Nsight Compute "

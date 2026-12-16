@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import numpy as np
 
 from .evaluate import evaluate_node
@@ -59,6 +62,54 @@ def fold_constants(graph: Graph, max_elements: int = 65_536) -> Graph:
         values[node.id] = result
         constant_ids.add(node.id)
         nodes.append(folded)
+    return Graph(nodes, graph.outputs)
+
+
+def _canonical_attrs(attrs: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    items: list[tuple[str, Any]] = []
+    for key in sorted(attrs):
+        value = attrs[key]
+        if isinstance(value, tuple):
+            items.append((key, tuple(value)))
+        else:
+            items.append((key, value))
+    return tuple(items)
+
+
+def eliminate_common_subexpressions(graph: Graph) -> Graph:
+    """Deduplicate pure non-output subexpressions while preserving semantics."""
+
+    outputs = set(graph.outputs)
+    aliases: dict[str, str] = {}
+    seen: dict[tuple[Any, ...], str] = {}
+    nodes: list[Node] = []
+
+    for node in graph.nodes:
+        remapped_inputs = tuple(aliases.get(input_id, input_id) for input_id in node.inputs)
+        if node.op in {Op.INPUT, Op.CONSTANT, Op.FUSED}:
+            nodes.append(
+                Node(node.id, node.op, remapped_inputs, node.attrs, node.output_type)
+                if remapped_inputs != node.inputs
+                else node
+            )
+            continue
+        key = (node.op, remapped_inputs, _canonical_attrs(node.attrs), node.output_type)
+        if key in seen:
+            if node.id in outputs:
+                nodes.append(
+                    Node(node.id, node.op, remapped_inputs, node.attrs, node.output_type)
+                    if remapped_inputs != node.inputs
+                    else node
+                )
+            else:
+                aliases[node.id] = seen[key]
+            continue
+        seen[key] = node.id
+        nodes.append(
+            Node(node.id, node.op, remapped_inputs, node.attrs, node.output_type)
+            if remapped_inputs != node.inputs
+            else node
+        )
     return Graph(nodes, graph.outputs)
 
 
@@ -137,5 +188,6 @@ def optimize_graph(graph: Graph) -> Graph:
 
     live = eliminate_dead_code(graph)
     folded = fold_constants(live)
-    live_folded = eliminate_dead_code(folded)
+    cse = eliminate_common_subexpressions(folded)
+    live_folded = eliminate_dead_code(cse)
     return fuse_elementwise(live_folded)

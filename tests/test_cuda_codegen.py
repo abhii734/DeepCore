@@ -80,3 +80,13 @@ def test_codegen_handles_empty_softmax_layernorm_and_zero_dim_sum():
     z_sum = b2.sum(z, axis=1)
     z_src = generate_cuda_source(b2.build(z_sum))
     assert "static_cast<float>(0)" in z_src
+
+
+def test_codegen_emits_naive_and_tiled_gemm_kernels(matmul_graph):
+    naive_src = generate_cuda_source(matmul_graph, matmul_mode="naive")
+    tiled_src = generate_cuda_source(matmul_graph, matmul_mode="tiled")
+    assert "for (int kk = 0; kk < k; ++kk)" in naive_src
+    assert "__shared__ double tile_a[16][16]" in tiled_src
+    assert "__shared__ double tile_b[16][16]" in tiled_src
+    with pytest.raises(ValueError, match="Unknown matmul_mode"):
+        generate_cuda_source(matmul_graph, matmul_mode="bad")

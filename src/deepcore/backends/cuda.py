@@ -11,7 +11,7 @@ import numpy as np
 
 from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
-from .cuda_codegen import CUSTOM_KERNEL_OPS, cuda_kernel_name, generate_cuda_source
+from .cuda_codegen import CUSTOM_KERNEL_OPS, GEMM_TILE_SIZE, cuda_kernel_name, generate_cuda_source
 
 
 def _load_cupy() -> Any:
@@ -34,11 +34,12 @@ def _load_cupy() -> Any:
 class CudaBackend:
     """Compiled CUDA execution backend using NVRTC kernels and CuPy buffers."""
 
-    def __init__(self, graph: Graph) -> None:
+    def __init__(self, graph: Graph, *, matmul_mode: str = "cublas") -> None:
         self.cp = _load_cupy()
         self.graph = graph
+        self.matmul_mode = matmul_mode
         self.memory_plan: MemoryPlan = plan_memory(graph)
-        self.source = generate_cuda_source(graph)
+        self.source = generate_cuda_source(graph, matmul_mode=matmul_mode)
         self._constants: dict[str, Any] = {}
         self._kernels: dict[str, Any] = {}
         for node in graph.nodes:
@@ -47,12 +48,15 @@ class CudaBackend:
                     node.attrs["data"], dtype=np.dtype(node.output_type.dtype.value)
                 ).reshape(node.output_type.shape)
                 self._constants[node.id] = self.cp.asarray(host)
-        if any(node.op in CUSTOM_KERNEL_OPS for node in graph.nodes):
+        custom_ops = set(CUSTOM_KERNEL_OPS)
+        if matmul_mode != "cublas":
+            custom_ops.add(Op.MATMUL)
+        if any(node.op in custom_ops for node in graph.nodes):
             self._module = self.cp.RawModule(code=self.source, options=("--std=c++11",))
             self._kernels = {
                 node.id: self._module.get_function(cuda_kernel_name(node.id))
                 for node in graph.nodes
-                if node.op in CUSTOM_KERNEL_OPS
+                if node.op in custom_ops
             }
 
     def prepare_inputs(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -168,7 +172,22 @@ class CudaBackend:
         if node.op in unary_ops:
             return unary_ops[node.op](operands[0], out=out)
         if node.op is Op.MATMUL:
-            return cp.matmul(operands[0], operands[1], out=out)
+            if self.matmul_mode == "cublas":
+                return cp.matmul(operands[0], operands[1], out=out)
+            m, k = self.graph.node(node.inputs[0]).output_type.shape
+            n = self.graph.node(node.inputs[1]).output_type.shape[1]
+            if m == 0 or n == 0:
+                return out
+            if max(m, k, n) > np.iinfo(np.int32).max:
+                raise OverflowError("Generated GEMM kernels require dimensions < 2^31")
+            tile = GEMM_TILE_SIZE
+            grid = ((n + tile - 1) // tile, (m + tile - 1) // tile)
+            self._kernels[node.id](
+                grid,
+                (tile, tile),
+                (operands[0], operands[1], out, np.int32(m), np.int32(k), np.int32(n)),
+            )
+            return out
         if node.op is Op.RESHAPE:
             return cp.reshape(operands[0], node.output_type.shape)
         if node.op is Op.TRANSPOSE:

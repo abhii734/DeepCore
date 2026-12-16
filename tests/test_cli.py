@@ -116,3 +116,103 @@ def test_benchmark_command_cuda_records_cuda_events(monkeypatch, tmp_path):
     assert "cuda_events" in payload
     assert payload["cuda_events"]["optimized"]["samples_ms"] == [0.05, 0.05]
     assert payload["metadata"]["device"] == "Fake RTX"
+
+
+def test_gemm_benchmark_command_writes_measurements(monkeypatch, tmp_path):
+    import deepcore.cli as cli_module
+    from deepcore.backends.numpy import NumPyBackend
+
+    class _HostArray:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def get(self):
+            return self._arr
+
+    class _FakeRuntime:
+        @staticmethod
+        def getDeviceProperties(_device: int) -> dict[str, bytes]:
+            return {"name": b"Fake RTX"}
+
+        @staticmethod
+        def driverGetVersion() -> int:
+            return 13000
+
+        @staticmethod
+        def runtimeGetVersion() -> int:
+            return 12090
+
+    class _FakeCp:
+        __version__ = "14.2.0"
+
+        class cuda:
+            runtime = _FakeRuntime()
+
+    class _FakeGemmBackend(NumPyBackend):
+        cp = _FakeCp()
+
+        def prepare_inputs(self, inputs):
+            return inputs
+
+        def run_device(self, device_inputs):
+            return {key: _HostArray(val) for key, val in self.run(device_inputs).items()}
+
+        def measure_event_ms(self, call):
+            call()
+            return 0.1
+
+        def synchronize(self):
+            return None
+
+    monkeypatch.setattr(
+        cli_module,
+        "compile_graph",
+        lambda graph, backend, optimize=True, matmul_mode="cublas": _FakeGemmBackend(graph),
+    )
+    destination = tmp_path / "gemm.json"
+    assert (
+        main(
+            [
+                "gemm-benchmark",
+                "--sizes",
+                "4",
+                "--warmup",
+                "1",
+                "--repeat",
+                "2",
+                "--output",
+                str(destination),
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    assert payload["results"][0]["size"] == 4
+    assert payload["results"][0]["tiled"]["max_abs_error_vs_cublas"] == 0.0
+
+
+def test_cpp_run_command_reports_correctness(monkeypatch, capsys):
+    import deepcore.cpp_runner as cpp_module
+    from deepcore.cpp_runner import CppRunResult
+    from deepcore.evaluate import evaluate_graph
+    from deepcore.examples import build_mlp
+
+    graph, inputs = build_mlp(width=4, batch=2)
+    expected = evaluate_graph(graph, inputs)
+
+    monkeypatch.setattr(
+        cpp_module,
+        "run_cpp_plan",
+        lambda *_args, **_kwargs: CppRunResult(
+            outputs=expected,
+            device="Fake RTX",
+            buffers_allocated=2,
+            ops_executed=2,
+            cpp_cuda_events_median_ms=0.04,
+            stdout="",
+        ),
+    )
+    assert main(["cpp-run", "--width", "4", "--batch", "2", "--warmup", "1", "--repeat", "2"]) == 0
+    output = capsys.readouterr().out
+    assert "cpp_cuda_events_median_ms=0.040000" in output
+    assert "correct=yes" in output

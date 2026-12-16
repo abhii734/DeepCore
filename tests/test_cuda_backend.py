@@ -97,3 +97,23 @@ def test_cuda_modern_ops_and_reduction_kernels_match_numpy():
     act64 = as_host(compile_graph(g64, backend="cuda", optimize=True).run(in64))
     for name in exp64:
         np.testing.assert_allclose(act64[name], exp64[name], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled"])
+def test_cuda_custom_gemm_kernels_match_numpy_non_tile_aligned(matmul_mode):
+    from deepcore import GraphBuilder
+
+    rng = np.random.default_rng(77)
+    builder = GraphBuilder()
+    a = builder.input("a", (17, 19))
+    b = builder.input("b", (19, 13))
+    graph = builder.build(builder.matmul(a, b, name="c"))
+    inputs = {
+        "a": rng.normal(size=(17, 19)).astype(np.float32),
+        "b": rng.normal(size=(19, 13)).astype(np.float32),
+    }
+    expected = evaluate_graph(graph, inputs)["c"]
+    actual = as_host(
+        compile_graph(graph, backend="cuda", optimize=False, matmul_mode=matmul_mode).run(inputs)
+    )["c"]
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)

@@ -5,6 +5,7 @@ import numpy as np
 from deepcore import GraphBuilder, Op, compile_graph
 from deepcore.evaluate import evaluate_graph
 from deepcore.passes import (
+    eliminate_common_subexpressions,
     eliminate_dead_code,
     fold_constants,
     fuse_elementwise,
@@ -192,3 +193,48 @@ def test_random_multibranch_dags_match_reference():
         actual = compile_graph(optimized, optimize=True).run(opt_inputs)
         for out_name in expected:
             np.testing.assert_allclose(actual[out_name], expected[out_name], rtol=1e-5, atol=1e-5)
+
+
+def test_cse_deduplicates_cascading_subexpressions_and_preserves_outputs():
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 4))
+    a1 = builder.relu(x, name="a1")
+    a2 = builder.relu(x, name="a2")
+    b1 = builder.tanh(a1, name="b1")
+    b2 = builder.tanh(a2, name="b2")
+    out = builder.add(b1, b2, name="out")
+    graph = builder.build(out)
+
+    cse = eliminate_common_subexpressions(graph)
+    assert "a2" not in {node.id for node in cse.nodes}
+    assert "b2" not in {node.id for node in cse.nodes}
+    assert cse.node("out").inputs == ("b1", "b1")
+
+    inputs = {"x": np.linspace(-1.0, 1.0, 8, dtype=np.float32).reshape(2, 4)}
+    np.testing.assert_allclose(
+        evaluate_graph(cse, inputs)["out"], evaluate_graph(graph, inputs)["out"]
+    )
+
+    # Duplicate nodes exposed as graph outputs must remain materialized.
+    b2_builder = GraphBuilder()
+    x2 = b2_builder.input("x", (3,))
+    r1 = b2_builder.relu(x2, name="r1")
+    r2 = b2_builder.relu(x2, name="r2")
+    r3 = b2_builder.relu(x2, name="r3")
+    s1 = b2_builder.sum(r3, axis=0, keepdims=True, name="s1")
+    s2 = b2_builder.sum(r1, axis=0, keepdims=True, name="s2")
+    out_graph = b2_builder.build(r2, s1, s2)
+    cse_out = eliminate_common_subexpressions(out_graph)
+    assert "r2" in {node.id for node in cse_out.nodes}
+    assert "r3" not in {node.id for node in cse_out.nodes}
+    assert cse_out.node("s1").inputs == ("r1",)
+    assert cse_out.node("s2").inputs == ("r1",)
+    # After CSE, r1 has multiple consumers so fusion does not duplicate it.
+    opt = optimize_graph(out_graph)
+    assert "r1" in {node.id for node in opt.nodes}
+    res_ref = evaluate_graph(out_graph, {"x": np.array([-1.0, 2.0, 3.0], dtype=np.float32)})
+    res_opt = compile_graph(opt, optimize=True).run(
+        {"x": np.array([-1.0, 2.0, 3.0], dtype=np.float32)}
+    )
+    for key in res_ref:
+        np.testing.assert_allclose(res_opt[key], res_ref[key])

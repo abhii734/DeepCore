@@ -24,6 +24,8 @@ benchmarks/results/*.json
 
 # Generated CUDA output
 *.generated.cu
+cpp/build/
+*.exe
 
 # Local configuration and OS noise
 .env

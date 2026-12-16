@@ -17,7 +17,13 @@ class Backend(Protocol):
     def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
-def compile_graph(graph: Graph, backend: str = "numpy", optimize: bool = True) -> Backend:
+def compile_graph(
+    graph: Graph,
+    backend: str = "numpy",
+    optimize: bool = True,
+    *,
+    matmul_mode: str = "cublas",
+) -> Backend:
     """Validate, optimize, and bind a graph to an execution backend."""
 
     selected = backend.lower()
@@ -29,5 +35,5 @@ def compile_graph(graph: Graph, backend: str = "numpy", optimize: bool = True) -
     if selected == "cuda":
         from .backends.cuda import CudaBackend
 
-        return CudaBackend(executable_graph)
+        return CudaBackend(executable_graph, matmul_mode=matmul_mode)
     raise ValueError(f"Unknown backend {backend!r}; choose 'numpy' or 'cuda'")

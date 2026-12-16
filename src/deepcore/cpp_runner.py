@@ -1,0 +1,275 @@
+"""Export DeepCore execution plans and run them via the standalone C++20 NVRTC runner."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .backends.cuda_codegen import GEMM_TILE_SIZE, cuda_kernel_name, generate_cuda_source
+from .evaluate import constant_array, normalize_numpy_inputs
+from .ir import Graph, Op
+from .memory import MemoryPlan, plan_memory
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_CPP_SOURCE = _REPO_ROOT / "cpp" / "deepcore_runner.cpp"
+_DEFAULT_BUILD_DIR = _REPO_ROOT / "cpp" / "build"
+
+
+@dataclass(frozen=True, slots=True)
+class CppRunResult:
+    outputs: dict[str, np.ndarray]
+    device: str
+    buffers_allocated: int
+    ops_executed: int
+    cpp_cuda_events_median_ms: float
+    stdout: str
+
+
+def _op_launch_spec(graph: Graph, node: Any, memory_plan: MemoryPlan) -> str:
+    out_buf_id = memory_plan.assignments[node.id].buffer_id
+    kernel_name = cuda_kernel_name(node.id)
+    if node.op is Op.FUSED:
+        size = node.output_type.size
+        grid_x = min((size + 255) // 256, 65_535) if size > 0 else 0
+        scalars = [size]
+        in_ids = list(node.inputs)
+        return (
+            f"OP {node.id} elementwise {kernel_name} {grid_x} 1 256 1 "
+            f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+            f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+        )
+    if node.op is Op.MATMUL:
+        m, k = graph.node(node.inputs[0]).output_type.shape
+        n = graph.node(node.inputs[1]).output_type.shape[1]
+        tile = GEMM_TILE_SIZE
+        grid_x = (n + tile - 1) // tile if m > 0 and n > 0 else 0
+        grid_y = (m + tile - 1) // tile if m > 0 and n > 0 else 0
+        scalars = [m, k, n]
+        in_ids = list(node.inputs)
+        return (
+            f"OP {node.id} gemm {kernel_name} {grid_x} {grid_y} {tile} {tile} "
+            f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+            f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+        )
+    if node.op in {Op.SOFTMAX, Op.LAYERNORM}:
+        x_type = graph.node(node.inputs[0]).output_type
+        norm_axis = int(node.attrs.get("axis", -1)) % len(x_type.shape)
+        num_slices = math.prod(x_type.shape[:norm_axis]) * math.prod(x_type.shape[norm_axis + 1 :])
+        grid_x = min(num_slices, 65_535) if x_type.size > 0 else 0
+        scalars = [num_slices]
+        in_ids = list(node.inputs)
+        return (
+            f"OP {node.id} slice {kernel_name} {grid_x} 1 256 1 "
+            f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+            f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+        )
+    if node.op is Op.SUM:
+        x_type = graph.node(node.inputs[0]).output_type
+        axis = node.attrs.get("axis")
+        if axis is None:
+            grid_x = 1 if x_type.size > 0 else 0
+            scalars = [x_type.size]
+        else:
+            norm_axis = int(axis) % len(x_type.shape)
+            num_slices = math.prod(x_type.shape[:norm_axis]) * math.prod(
+                x_type.shape[norm_axis + 1 :]
+            )
+            grid_x = (
+                min(
+                    (num_slices + 255) // 256 if x_type.shape[norm_axis] == 0 else num_slices,
+                    65_535,
+                )
+                if node.output_type.size > 0
+                else 0
+            )
+            scalars = [num_slices]
+        in_ids = list(node.inputs)
+        return (
+            f"OP {node.id} sum {kernel_name} {grid_x} 1 256 1 "
+            f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+            f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+        )
+    raise ValueError(
+        f"C++ runner currently supports FUSED, MATMUL, SOFTMAX, LAYERNORM, and SUM; got {node.op.value}"
+    )
+
+
+def export_execution_plan(
+    graph: Graph,
+    inputs: Mapping[str, Any],
+    destination: str | os.PathLike[str],
+    *,
+    matmul_mode: str = "tiled",
+) -> Path:
+    """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
+
+    if matmul_mode not in {"naive", "tiled"}:
+        raise ValueError("C++ runner requires matmul_mode 'naive' or 'tiled'")
+    dest = Path(destination)
+    dest.mkdir(parents=True, exist_ok=True)
+    normalized = normalize_numpy_inputs(graph, inputs)
+    memory_plan = plan_memory(graph)
+
+    cu_path = dest / "kernels.cu"
+    cu_path.write_text(generate_cuda_source(graph, matmul_mode=matmul_mode), encoding="utf-8")
+
+    lines = [f"CUDA_SOURCE {cu_path.resolve()}"]
+
+    unique_buffers: dict[int, int] = {}
+    for alloc in memory_plan.assignments.values():
+        unique_buffers[alloc.buffer_id] = alloc.nbytes
+    for buffer_id in sorted(unique_buffers):
+        lines.append(f"BUFFER {buffer_id} {unique_buffers[buffer_id]}")
+
+    for node in graph.nodes:
+        if node.op is Op.CONSTANT:
+            arr = np.ascontiguousarray(constant_array(node))
+            blob_path = (dest / f"const_{node.id}.bin").resolve()
+            blob_path.write_bytes(arr.tobytes())
+            lines.append(f"CONSTANT {node.id} {arr.nbytes} {blob_path}")
+        elif node.op is Op.INPUT:
+            arr = np.ascontiguousarray(normalized[node.id])
+            blob_path = (dest / f"input_{node.id}.bin").resolve()
+            blob_path.write_bytes(arr.tobytes())
+            lines.append(f"INPUT {node.id} {arr.nbytes} {blob_path}")
+
+    for node in graph.nodes:
+        if node.op in {Op.INPUT, Op.CONSTANT}:
+            continue
+        lines.append(_op_launch_spec(graph, node, memory_plan))
+
+    for out_name in graph.outputs:
+        alloc = memory_plan.assignments[out_name]
+        out_path = (dest / f"out_{out_name}.bin").resolve()
+        lines.append(f"OUTPUT {out_name} {alloc.buffer_id} {alloc.nbytes} {out_path}")
+
+    plan_path = dest / "plan.dplan"
+    plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return plan_path
+
+
+def find_cxx_compiler() -> str | None:
+    """Locate a C++20-capable compiler on PATH or standard WinLibs/LLVM locations."""
+
+    for candidate in ("g++", "clang++", "cl"):
+        found = shutil.which(candidate)
+        if found is not None:
+            return found
+    if sys.platform == "win32":
+        winget_pkgs = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
+        if winget_pkgs.exists():
+            for exe_name in ("g++.exe", "clang++.exe"):
+                matches = sorted(winget_pkgs.glob(f"*/**/bin/{exe_name}"))
+                if matches:
+                    return str(matches[0])
+    return None
+
+
+def find_nvrtc_library() -> Path | None:
+    """Locate the NVRTC shared library inside the active Python environment or PATH."""
+
+    if sys.platform == "win32":
+        lib_name = "nvrtc64_120_0.dll"
+        venv_candidate = (
+            Path(sys.prefix) / "Lib" / "site-packages" / "nvidia" / "cuda_nvrtc" / "bin" / lib_name
+        )
+        if venv_candidate.is_file():
+            return venv_candidate
+    else:
+        lib_name = "libnvrtc.so"
+        matches = sorted(
+            Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so*")
+        )
+        if matches:
+            return matches[0]
+    found = shutil.which(lib_name)
+    return Path(found) if found is not None else None
+
+
+def build_cpp_runner(build_dir: str | os.PathLike[str] = _DEFAULT_BUILD_DIR) -> Path:
+    """Compile cpp/deepcore_runner.cpp with C++20 optimization enabled."""
+
+    compiler = find_cxx_compiler()
+    if compiler is None:
+        raise RuntimeError("No C++20 compiler (g++, clang++, or cl) was found on PATH.")
+    out_dir = Path(build_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe_name = "deepcore_runner.exe" if sys.platform == "win32" else "deepcore_runner"
+    binary = out_dir / exe_name
+    if binary.exists() and binary.stat().st_mtime >= _CPP_SOURCE.stat().st_mtime:
+        return binary
+
+    compiler_name = Path(compiler).name.lower()
+    if "cl" in compiler_name and "clang" not in compiler_name:
+        cmd = [compiler, "/std:c++20", "/O2", "/EHsc", str(_CPP_SOURCE), f"/Fe:{binary}"]
+    else:
+        cmd = [compiler, "-std=c++20", "-O2", str(_CPP_SOURCE), "-o", str(binary)]
+        if sys.platform == "win32":
+            cmd.append("-static")
+        else:
+            cmd.append("-ldl")
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"Failed compiling C++20 runner:\n{result.stdout}\n{result.stderr}")
+    return binary
+
+
+def run_cpp_plan(
+    graph: Graph,
+    inputs: Mapping[str, Any],
+    work_dir: str | os.PathLike[str],
+    *,
+    matmul_mode: str = "tiled",
+    warmup: int = 10,
+    repeat: int = 50,
+    build_dir: str | os.PathLike[str] = _DEFAULT_BUILD_DIR,
+) -> CppRunResult:
+    """Compile and execute a DeepCore graph via the standalone C++20 CUDA/NVRTC runner."""
+
+    plan_path = export_execution_plan(graph, inputs, work_dir, matmul_mode=matmul_mode)
+    binary = build_cpp_runner(build_dir=build_dir)
+    nvrtc_path = find_nvrtc_library()
+    cmd = [str(binary), str(plan_path), "--warmup", str(warmup), "--repeat", str(repeat)]
+    if nvrtc_path is not None:
+        cmd.extend(["--nvrtc", str(nvrtc_path)])
+    env = os.environ.copy()
+    if nvrtc_path is not None:
+        env["PATH"] = f"{nvrtc_path.parent}{os.pathsep}{env.get('PATH', '')}"
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"C++20 runner failed:\n{proc.stdout}\n{proc.stderr}")
+
+    parsed: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            parsed[key.strip()] = val.strip()
+
+    dest = Path(work_dir)
+    outputs: dict[str, np.ndarray] = {}
+    for out_name in graph.outputs:
+        tensor_type = graph.node(out_name).output_type
+        raw = (dest / f"out_{out_name}.bin").read_bytes()
+        outputs[out_name] = (
+            np.frombuffer(raw, dtype=np.dtype(tensor_type.dtype.value))
+            .reshape(tensor_type.shape)
+            .copy()
+        )
+
+    return CppRunResult(
+        outputs=outputs,
+        device=parsed["device"],
+        buffers_allocated=int(parsed["buffers_allocated"]),
+        ops_executed=int(parsed["ops_executed"]),
+        cpp_cuda_events_median_ms=float(parsed["cpp_cuda_events_median_ms"]),
+        stdout=proc.stdout,
+    )
