@@ -45,6 +45,20 @@ uv run deepcore benchmark \
   --output benchmarks/results/cuda-mlp.json
 ```
 
+GEMM (`naive`, `tiled`, `cublas`, supporting `--shapes MxKxN` and `--dtype`):
+
+```bash
+uv run deepcore gemm-benchmark \
+  --shapes 128x128x128,256x256x256,512x512x512,128x256x64,255x127x65 \
+  --warmup 10 --repeat 30 \
+  --output benchmarks/results/cuda-gemm-stage1a.json
+```
+
+`gemm-benchmark` separates three timing layers for every implementation:
+- `kernel_only`: CUDA events around `run_allocated(..., copy_outputs=False)` with pre-allocated buffers (excludes allocation, output `.copy()`, and H2D staging).
+- `run_device` (top-level stats): CUDA events around `run_device()` (includes per-call buffer allocation and output `.copy()`, excludes H2D staging).
+- `end_to_end_host`: host wall-clock `perf_counter()` around `run()` + stream sync (includes H2D staging, `run_device()`, and sync).
+
 ## Interpretation
 
 - `speedup = baseline_median / optimized_median`.

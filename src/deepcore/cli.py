@@ -67,12 +67,14 @@ def _metadata(
     batch: int,
     baseline: Backend,
     optimized: Backend,
+    *,
+    dtype: str = "float32",
 ) -> dict[str, Any]:
-    metadata = {
+    metadata: dict[str, Any] = {
         "backend": backend_name,
         "width": width,
         "batch": batch,
-        "dtype": "float32",
+        "dtype": dtype,
         "python": platform.python_version(),
         "platform": platform.platform(),
         "numpy": np.__version__,
@@ -159,88 +161,171 @@ def _cuda_source(args: argparse.Namespace) -> int:
     return 0
 
 
-def _gemm_benchmark(args: argparse.Namespace) -> int:
-    from .benchmark import measure
-    from .builder import GraphBuilder
-
-    rng = np.random.default_rng(7)
-    sizes = [int(item.strip()) for item in args.sizes.split(",") if item.strip()]
+def _parse_gemm_shapes(sizes_arg: str, shapes_arg: str | None) -> list[tuple[int, int, int]]:
+    if shapes_arg is not None:
+        parsed: list[tuple[int, int, int]] = []
+        for token in shapes_arg.split(","):
+            item = token.strip().lower()
+            if not item:
+                continue
+            parts = item.split("x")
+            if len(parts) != 3:
+                raise ValueError(f"Invalid GEMM shape {token!r}; expected MxKxN")
+            m, k, n = (int(part) for part in parts)
+            if m <= 0 or k < 0 or n <= 0:
+                raise ValueError(f"GEMM dimensions must satisfy M>0, K>=0, N>0; got {token!r}")
+            parsed.append((m, k, n))
+        if not parsed:
+            raise ValueError("At least one matrix shape is required")
+        return parsed
+    sizes = [int(item.strip()) for item in sizes_arg.split(",") if item.strip()]
     if not sizes:
         raise ValueError("At least one matrix size is required")
+    return [(dim, dim, dim) for dim in sizes]
+
+
+def _measure_gemm_variant(
+    backend: Any,
+    inputs: dict[str, np.ndarray],
+    device_inputs: dict[str, Any],
+    *,
+    warmup: int,
+    repeats: int,
+    flops: float,
+) -> dict[str, Any]:
+    from .benchmark import measure
+
+    buffers = backend.allocate_buffers()
+    kernel_only = measure(
+        lambda: backend.run_allocated(device_inputs, buffers, copy_outputs=False),
+        warmup=warmup,
+        repeats=repeats,
+        synchronize=backend.synchronize,
+        timer=backend.measure_event_ms,
+    )
+    run_dev = measure(
+        lambda: backend.run_device(device_inputs),
+        warmup=warmup,
+        repeats=repeats,
+        synchronize=backend.synchronize,
+        timer=backend.measure_event_ms,
+    )
+    end_to_end = measure(
+        lambda: backend.run(inputs),
+        warmup=warmup,
+        repeats=repeats,
+        synchronize=backend.synchronize,
+    )
+    return {
+        **run_dev.to_dict(),
+        "tflops": flops / (run_dev.median_ms * 1e9) if run_dev.median_ms > 0 else 0.0,
+        "kernel_only": {
+            **kernel_only.to_dict(),
+            "tflops": flops / (kernel_only.median_ms * 1e9) if kernel_only.median_ms > 0 else 0.0,
+        },
+        "end_to_end_host": end_to_end.to_dict(),
+    }
+
+
+def _gemm_benchmark(args: argparse.Namespace) -> int:
+    from .builder import GraphBuilder
+    from .evaluate import evaluate_graph
+    from .ir import DType
+
+    rng = np.random.default_rng(7)
+    shapes = _parse_gemm_shapes(args.sizes, args.shapes)
+    dtype = DType(args.dtype)
+    np_dtype = np.dtype(dtype.value)
     results: list[dict[str, Any]] = []
     last_cublas: Any = None
     last_tiled: Any = None
-    for dim in sizes:
+    for m, k, n in shapes:
         builder = GraphBuilder()
-        a = builder.input("a", (dim, dim))
-        b = builder.input("b", (dim, dim))
+        a = builder.input("a", (m, k), dtype=dtype)
+        b = builder.input("b", (k, n), dtype=dtype)
         graph = builder.build(builder.matmul(a, b, name="c"))
         inputs = {
-            "a": rng.normal(0, 0.25, size=(dim, dim)).astype(np.float32),
-            "b": rng.normal(0, 0.25, size=(dim, dim)).astype(np.float32),
+            "a": rng.normal(0, 0.25, size=(m, k)).astype(np_dtype),
+            "b": rng.normal(0, 0.25, size=(k, n)).astype(np_dtype),
         }
+        expected_np = evaluate_graph(graph, inputs)["c"]
         cublas = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="cublas"))
         naive = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="naive"))
         tiled = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="tiled"))
         last_cublas, last_tiled = cublas, tiled
 
         device_inputs = cublas.prepare_inputs(inputs)
-        ref = cublas.run_device(device_inputs)["c"].get()
+        ref_cublas = cublas.run_device(device_inputs)["c"].get()
         naive_out = naive.run_device(device_inputs)["c"].get()
         tiled_out = tiled.run_device(device_inputs)["c"].get()
 
-        cublas_stats = measure(
-            lambda backend=cublas, dev=device_inputs: backend.run_device(dev),
-            warmup=args.warmup,
-            repeats=args.repeat,
-            synchronize=cublas.synchronize,
-            timer=cublas.measure_event_ms,
+        flops = 2.0 * m * k * n
+        cublas_stats = _measure_gemm_variant(
+            cublas, inputs, device_inputs, warmup=args.warmup, repeats=args.repeat, flops=flops
         )
-        naive_stats = measure(
-            lambda backend=naive, dev=device_inputs: backend.run_device(dev),
-            warmup=args.warmup,
-            repeats=args.repeat,
-            synchronize=naive.synchronize,
-            timer=naive.measure_event_ms,
+        naive_stats = _measure_gemm_variant(
+            naive, inputs, device_inputs, warmup=args.warmup, repeats=args.repeat, flops=flops
         )
-        tiled_stats = measure(
-            lambda backend=tiled, dev=device_inputs: backend.run_device(dev),
-            warmup=args.warmup,
-            repeats=args.repeat,
-            synchronize=tiled.synchronize,
-            timer=tiled.measure_event_ms,
+        tiled_stats = _measure_gemm_variant(
+            tiled, inputs, device_inputs, warmup=args.warmup, repeats=args.repeat, flops=flops
         )
-        flops = 2.0 * (dim**3)
-        entry = {
-            "size": dim,
+
+        naive_stats["max_abs_error_vs_cublas"] = float(np.max(np.abs(naive_out - ref_cublas)))
+        naive_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(naive_out - expected_np)))
+        tiled_stats["max_abs_error_vs_cublas"] = float(np.max(np.abs(tiled_out - ref_cublas)))
+        tiled_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(tiled_out - expected_np)))
+        tiled_stats["speedup_vs_naive"] = (
+            naive_stats["median_ms"] / tiled_stats["median_ms"]
+            if tiled_stats["median_ms"] > 0
+            else None
+        )
+        tiled_stats["kernel_only"]["speedup_vs_naive"] = (
+            naive_stats["kernel_only"]["median_ms"] / tiled_stats["kernel_only"]["median_ms"]
+            if tiled_stats["kernel_only"]["median_ms"] > 0
+            else None
+        )
+        cublas_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(ref_cublas - expected_np)))
+        cublas_stats["speedup_vs_tiled"] = (
+            tiled_stats["median_ms"] / cublas_stats["median_ms"]
+            if cublas_stats["median_ms"] > 0
+            else None
+        )
+        cublas_stats["kernel_only"]["speedup_vs_tiled"] = (
+            tiled_stats["kernel_only"]["median_ms"] / cublas_stats["kernel_only"]["median_ms"]
+            if cublas_stats["kernel_only"]["median_ms"] > 0
+            else None
+        )
+
+        entry: dict[str, Any] = {
+            "m": m,
+            "k": k,
+            "n": n,
+            "dtype": dtype.value,
             "flops": flops,
-            "naive": {
-                **naive_stats.to_dict(),
-                "tflops": flops / (naive_stats.median_ms * 1e9),
-                "max_abs_error_vs_cublas": float(np.max(np.abs(naive_out - ref))),
-            },
-            "tiled": {
-                **tiled_stats.to_dict(),
-                "tflops": flops / (tiled_stats.median_ms * 1e9),
-                "max_abs_error_vs_cublas": float(np.max(np.abs(tiled_out - ref))),
-                "speedup_vs_naive": naive_stats.median_ms / tiled_stats.median_ms,
-            },
-            "cublas": {
-                **cublas_stats.to_dict(),
-                "tflops": flops / (cublas_stats.median_ms * 1e9),
-                "speedup_vs_tiled": tiled_stats.median_ms / cublas_stats.median_ms,
-            },
+            "naive": naive_stats,
+            "tiled": tiled_stats,
+            "cublas": cublas_stats,
         }
+        if m == k == n:
+            entry["size"] = m
         results.append(entry)
         print(
-            f"size={dim} naive_ms={naive_stats.median_ms:.4f} "
-            f"tiled_ms={tiled_stats.median_ms:.4f} cublas_ms={cublas_stats.median_ms:.4f} "
-            f"tiled_vs_naive={entry['tiled']['speedup_vs_naive']:.2f}x"
+            f"shape={m}x{k}x{n} dtype={dtype.value} "
+            f"kernel_ms=(naive={naive_stats['kernel_only']['median_ms']:.4f}, "
+            f"tiled={tiled_stats['kernel_only']['median_ms']:.4f}, "
+            f"cublas={cublas_stats['kernel_only']['median_ms']:.4f}) "
+            f"run_device_ms=(naive={naive_stats['median_ms']:.4f}, "
+            f"tiled={tiled_stats['median_ms']:.4f}, cublas={cublas_stats['median_ms']:.4f})"
         )
-    payload = {
-        "results": results,
-        "metadata": _metadata("cuda", sizes[-1], sizes[-1], last_cublas, last_tiled),
+
+    last_m, _last_k, last_n = shapes[-1]
+    metadata = _metadata("cuda", last_n, last_m, last_cublas, last_tiled, dtype=dtype.value)
+    metadata["timing_methodology"] = {
+        "kernel_only": "CUDA events around run_allocated(..., copy_outputs=False) with pre-allocated device buffers (excludes allocation, output copy, and H2D transfer)",
+        "run_device": "CUDA events around run_device() (includes per-call buffer allocation and output .copy(), excludes H2D transfer)",
+        "end_to_end_host": "Host wall-clock perf_counter around run() + stream synchronize (includes H2D input transfer, run_device, and sync)",
     }
+    payload = {"results": results, "metadata": metadata}
     content = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     _write_text(args.output, content)
     if args.output:
@@ -298,6 +383,11 @@ def create_parser() -> argparse.ArgumentParser:
         "gemm-benchmark", help="compare naive, shared-memory tiled, and cuBLAS GEMM"
     )
     gemm_bench.add_argument("--sizes", default="128,256,512", help="comma-separated square sizes")
+    gemm_bench.add_argument(
+        "--shapes",
+        help="comma-separated MxKxN shapes (overrides --sizes, e.g. 128x128x128,128x256x64)",
+    )
+    gemm_bench.add_argument("--dtype", choices=("float32", "float64"), default="float32")
     gemm_bench.add_argument("--warmup", type=int, default=10)
     gemm_bench.add_argument("--repeat", type=int, default=30)
     gemm_bench.add_argument("--output", help="optional JSON destination")

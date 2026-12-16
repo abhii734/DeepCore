@@ -194,27 +194,44 @@ class CudaBackend:
             return cp.transpose(operands[0], axes=node.attrs.get("axes"))
         raise ValueError(f"Unsupported CUDA operation {node.op.value}")
 
-    def run_device(self, device_inputs: Mapping[str, Any]) -> dict[str, Any]:
-        """Execute using already-staged device inputs without host-to-device copies."""
+    def allocate_buffers(self) -> dict[int, Any]:
+        """Pre-allocate device activation buffers for reuse across timed iterations."""
+
+        buffers: dict[int, Any] = {}
+        for allocation in self.memory_plan.assignments.values():
+            if allocation.buffer_id not in buffers:
+                buffers[allocation.buffer_id] = self.cp.empty(
+                    allocation.shape, dtype=self.cp.dtype(allocation.dtype.value)
+                )
+        return buffers
+
+    def run_allocated(
+        self,
+        device_inputs: Mapping[str, Any],
+        buffers: Mapping[int, Any],
+        *,
+        copy_outputs: bool = False,
+    ) -> dict[str, Any]:
+        """Execute into pre-allocated device buffers, optionally isolating outputs."""
 
         values = dict(device_inputs)
         values.update(self._constants)
-        buffers: dict[int, Any] = {}
         for node in self.graph.nodes:
             if node.op in {Op.INPUT, Op.CONSTANT}:
                 continue
-            allocation = self.memory_plan.assignments[node.id]
-            buffer_id = allocation.buffer_id
-            if buffer_id not in buffers:
-                buffers[buffer_id] = self.cp.empty(
-                    allocation.shape, dtype=self.cp.dtype(allocation.dtype.value)
-                )
-            destination = buffers[buffer_id]
+            destination = buffers[self.memory_plan.assignments[node.id].buffer_id]
             result = self._execute(node, values, destination)
             if result is not destination:
                 destination[...] = result
             values[node.id] = destination
-        return {output: values[output].copy() for output in self.graph.outputs}
+        if copy_outputs:
+            return {output: values[output].copy() for output in self.graph.outputs}
+        return {output: values[output] for output in self.graph.outputs}
+
+    def run_device(self, device_inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute using already-staged device inputs without host-to-device copies."""
+
+        return self.run_allocated(device_inputs, self.allocate_buffers(), copy_outputs=True)
 
     def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
         return self.run_device(self.prepare_inputs(inputs))

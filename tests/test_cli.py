@@ -154,6 +154,12 @@ def test_gemm_benchmark_command_writes_measurements(monkeypatch, tmp_path):
         def prepare_inputs(self, inputs):
             return inputs
 
+        def allocate_buffers(self):
+            return {}
+
+        def run_allocated(self, device_inputs, buffers, *, copy_outputs=False):
+            return self.run_device(device_inputs)
+
         def run_device(self, device_inputs):
             return {key: _HostArray(val) for key, val in self.run(device_inputs).items()}
 
@@ -189,6 +195,46 @@ def test_gemm_benchmark_command_writes_measurements(monkeypatch, tmp_path):
     payload = json.loads(destination.read_text(encoding="utf-8"))
     assert payload["results"][0]["size"] == 4
     assert payload["results"][0]["tiled"]["max_abs_error_vs_cublas"] == 0.0
+    assert payload["results"][0]["tiled"]["max_abs_error_vs_numpy"] == 0.0
+    assert "kernel_only" in payload["results"][0]["tiled"]
+    assert "end_to_end_host" in payload["results"][0]["tiled"]
+
+    nonsquare_dest = tmp_path / "gemm_nonsquare.json"
+    assert (
+        main(
+            [
+                "gemm-benchmark",
+                "--shapes",
+                "4x6x5",
+                "--dtype",
+                "float64",
+                "--warmup",
+                "1",
+                "--repeat",
+                "2",
+                "--output",
+                str(nonsquare_dest),
+            ]
+        )
+        == 0
+    )
+    ns_payload = json.loads(nonsquare_dest.read_text(encoding="utf-8"))
+    row = ns_payload["results"][0]
+    assert (row["m"], row["k"], row["n"]) == (4, 6, 5)
+    assert row["dtype"] == "float64"
+    assert ns_payload["metadata"]["dtype"] == "float64"
+    assert ns_payload["metadata"]["timing_methodology"]["kernel_only"]
+
+    import pytest
+
+    for bad_args in (
+        ["--shapes", "4x6"],
+        ["--shapes", "0x4x4"],
+        ["--shapes", " , "],
+        ["--sizes", ""],
+    ):
+        with pytest.raises(ValueError):
+            main(["gemm-benchmark", *bad_args])
 
 
 def test_cpp_run_command_reports_correctness(monkeypatch, capsys):
