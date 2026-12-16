@@ -21,6 +21,9 @@ junit.xml
 # Generated benchmark artifacts
 benchmarks/results/*.json
 !benchmarks/results/.gitkeep
+!benchmarks/results/cuda-mlp.json
+!benchmarks/results/cuda-gemm.json
+benchmarks/results/*.ncu-rep
 
 # Generated CUDA output
 *.generated.cu

@@ -20,7 +20,7 @@ For CUDA work, install the CuPy build that matches the machine's CUDA driver and
 
 ```bash
 uv sync --extra gpu
-uv run pytest -m cuda -n 0
+uv run pytest -m cuda --no-cov
 uv run deepcore demo --backend cuda
 ```
 
