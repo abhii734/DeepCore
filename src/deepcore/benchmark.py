@@ -89,12 +89,26 @@ def _validate_counts(warmup: int, repeats: int) -> None:
         raise ValueError("repeats must be positive")
 
 
+def _time_call(
+    call: Callable[[], Any],
+    sync: Callable[[], None],
+    timer: Callable[[Callable[[], Any]], float] | None,
+) -> float:
+    if timer is not None:
+        return float(timer(call))
+    started = time.perf_counter()
+    call()
+    sync()
+    return (time.perf_counter() - started) * 1_000
+
+
 def measure(
     call: Callable[[], Any],
     *,
     warmup: int = 10,
     repeats: int = 50,
     synchronize: Callable[[], None] | None = None,
+    timer: Callable[[Callable[[], Any]], float] | None = None,
 ) -> TimingStats:
     """Measure one callable, synchronizing asynchronous work inside the timed region."""
 
@@ -103,12 +117,7 @@ def measure(
     for _ in range(warmup):
         call()
         sync()
-    samples: list[float] = []
-    for _ in range(repeats):
-        started = time.perf_counter()
-        call()
-        sync()
-        samples.append((time.perf_counter() - started) * 1_000)
+    samples: list[float] = [_time_call(call, sync, timer) for _ in range(repeats)]
     return TimingStats(tuple(samples), warmup)
 
 
@@ -119,6 +128,7 @@ def benchmark_pair(
     warmup: int = 10,
     repeats: int = 50,
     synchronize: Callable[[], None] | None = None,
+    timer: Callable[[Callable[[], Any]], float] | None = None,
 ) -> BenchmarkComparison:
     """Measure two callables with interleaved samples and alternating order."""
 
@@ -137,10 +147,7 @@ def benchmark_pair(
         if index % 2:
             calls = tuple(reversed(calls))
         for call, samples in calls:
-            started = time.perf_counter()
-            call()
-            sync()
-            samples.append((time.perf_counter() - started) * 1_000)
+            samples.append(_time_call(call, sync, timer))
     return BenchmarkComparison(
         TimingStats(tuple(baseline_samples), warmup),
         TimingStats(tuple(optimized_samples), warmup),

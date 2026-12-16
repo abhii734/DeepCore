@@ -121,3 +121,74 @@ def test_random_elementwise_graphs_match_reference():
         expected = evaluate_graph(graph, inputs)
         actual = compile_graph(graph, optimize=True).run(inputs)
         np.testing.assert_allclose(actual[value], expected[value], rtol=2e-6, atol=2e-6)
+
+
+def test_random_multibranch_dags_match_reference():
+    from deepcore import Graph
+    from deepcore.memory import plan_memory
+
+    rng = np.random.default_rng(2026)
+    for seed in range(12):
+        gen = np.random.default_rng(seed + 100)
+        batch, width = (2 + (seed % 3), 4 + (seed % 5))
+        builder = GraphBuilder()
+        x = builder.input("x", (batch, width))
+        y = builder.input("y", (1, width))
+        bias = builder.constant(gen.normal(0, 0.2, size=(width,)).astype(np.float32))
+        scale = builder.constant(gen.uniform(0.5, 1.5, size=()).astype(np.float32))
+        pool: list[str] = [x, y, bias, scale]
+        candidates: list[str] = [builder.add(x, y)]
+        pool.append(candidates[0])
+        builder.tanh(x, name="dead_branch")
+
+        for _step in range(10):
+            choice = int(gen.integers(0, 6))
+            a = pool[int(gen.integers(0, len(pool)))]
+            b = pool[int(gen.integers(0, len(pool)))]
+            if choice == 0:
+                node = builder.add(a, b)
+            elif choice == 1:
+                node = builder.sub(a, b)
+            elif choice == 2:
+                node = builder.mul(a, b)
+            elif choice == 3:
+                node = builder.relu(a)
+            elif choice == 4:
+                node = builder.tanh(a)
+            else:
+                node = builder.neg(a)
+            pool.append(node)
+            candidates.append(node)
+
+        # Add shape/reduction/normalization boundary ops fed by branches from the DAG.
+        branch_a = candidates[-1]
+        branch_b = candidates[len(candidates) // 2]
+        full_a = builder.add(branch_a, builder.constant(np.zeros((batch, width), dtype=np.float32)))
+        normed = builder.layernorm(full_a, axis=-1)
+        probs = builder.softmax(normed, axis=-1)
+        reduced = builder.sum(builder.transpose(probs), axis=0)
+        outputs = [branch_b, probs, reduced]
+        graph = builder.build(*dict.fromkeys(outputs))
+
+        optimized = optimize_graph(graph)
+        assert optimize_graph(optimized).to_dict() == optimized.to_dict()
+        assert Graph.from_dict(optimized.to_dict()).to_dict() == optimized.to_dict()
+
+        plan = plan_memory(optimized)
+        by_buffer: dict[int, list] = {}
+        for alloc in plan.assignments.values():
+            by_buffer.setdefault(alloc.buffer_id, []).append(alloc)
+        for allocs in by_buffer.values():
+            allocs.sort(key=lambda item: item.birth)
+            for idx in range(len(allocs) - 1):
+                assert allocs[idx].death < allocs[idx + 1].birth
+
+        inputs = {
+            "x": rng.normal(0, 0.5, size=(batch, width)).astype(np.float32),
+            "y": rng.normal(0, 0.5, size=(1, width)).astype(np.float32),
+        }
+        expected = evaluate_graph(graph, inputs)
+        opt_inputs = {name: inputs[name] for name in optimized.inputs}
+        actual = compile_graph(optimized, optimize=True).run(opt_inputs)
+        for out_name in expected:
+            np.testing.assert_allclose(actual[out_name], expected[out_name], rtol=1e-5, atol=1e-5)

@@ -18,6 +18,7 @@ Both paths return independent output copies. Host-to-device input transfer is pe
 - Warm up each callable; CUDA kernel/module loading is not treated as steady-state inference.
 - Interleave baseline and optimized samples and alternate their order to reduce thermal/time drift bias.
 - Synchronize the current CUDA stream **inside every timed sample**.
+- For `--backend cuda`, also record `cuda_events` timings around `run_device()` using `cp.cuda.Event` (separating device execution from host-to-device input staging and Python call setup).
 - Preserve all wall-clock samples in milliseconds.
 - Report median, mean, standard deviation, minimum, maximum, p95, and median-based speedup.
 - Save graph sizes, modeled memory, shapes, dtype, Python, platform, and available CUDA metadata.

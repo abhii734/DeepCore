@@ -125,3 +125,51 @@ def test_scalar_constant_round_trip():
     restored = Graph.from_dict(graph.to_dict())
     assert restored.to_dict() == graph.to_dict()
     assert restored.node(value).output_type.shape == ()
+
+
+def test_modern_ops_validation_and_round_trip():
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 3, 4))
+    scale = builder.input("scale", (4,))
+    bias = builder.input("bias", (4,))
+    normed = builder.layernorm(x, scale=scale, bias=bias, axis=-1, eps=1e-5)
+    reshaped = builder.reshape(normed, (-1, 4))
+    transposed = builder.transpose(reshaped)
+    probs = builder.softmax(transposed, axis=0)
+    graph = builder.build(probs)
+    assert graph.node(reshaped).output_type.shape == (6, 4)
+    assert graph.node(transposed).output_type.shape == (4, 6)
+    restored = Graph.from_dict(graph.to_dict())
+    assert restored.to_dict() == graph.to_dict()
+
+
+def test_modern_ops_reject_invalid_attributes_and_shapes():
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 3))
+    bad_scale = builder.input("bad_scale", (2,))
+    with pytest.raises(GraphValidationError, match="reshape"):
+        builder.reshape(x, (5,))
+    with pytest.raises(GraphValidationError, match="at most one -1"):
+        builder.reshape(x, (-1, -1))
+    with pytest.raises(GraphValidationError, match="infer -1"):
+        builder.reshape(x, (4, -1))
+    with pytest.raises(GraphValidationError, match="target shape"):
+        Graph((builder.node(x), Node("r", Op.RESHAPE, (x,), {}, TensorType((2, 3)))), ("r",))
+    with pytest.raises(GraphValidationError, match="permutation"):
+        builder.transpose(x, (0, 0))
+    with pytest.raises(GraphValidationError, match="length 2"):
+        builder.transpose(x, (0,))
+    with pytest.raises(GraphValidationError, match="softmax axis"):
+        builder.softmax(x, axis=3)
+    with pytest.raises(GraphValidationError, match="layernorm expects 1 to 3"):
+        Graph((builder.node(x), Node("ln", Op.LAYERNORM, (), {}, TensorType((2, 3)))), ("ln",))
+    with pytest.raises(GraphValidationError, match="parameter shape"):
+        builder.layernorm(x, scale=bad_scale)
+    with pytest.raises(GraphValidationError, match="positive real"):
+        builder.layernorm(x, eps=0.0)
+    with pytest.raises(GraphValidationError, match="requires scale"):
+        builder.layernorm(x, bias=bad_scale)
+    with pytest.raises(GraphValidationError, match="Unknown builder input"):
+        builder.reshape("missing", (1,))
+    with pytest.raises(GraphValidationError, match="Unknown builder input"):
+        builder.transpose("missing")

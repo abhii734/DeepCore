@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from deepcore import DType, GraphBuilder
@@ -39,3 +40,43 @@ def test_codegen_rejects_float16_with_clear_error():
     graph = fuse_elementwise(builder.build(builder.tanh(builder.relu(x))))
     with pytest.raises(NotImplementedError, match="float32 and float64"):
         generate_cuda_source(graph)
+
+
+def test_codegen_supports_sub_div_sqrt_and_warp_reductions():
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 8))
+    y = builder.input("y", (8,))
+    scale = builder.input("scale", (8,))
+    bias = builder.input("bias", (8,))
+    elem = builder.sqrt(
+        builder.div(builder.sub(x, y), builder.constant(np.array(2.0, dtype=np.float32)))
+    )
+    normed = builder.layernorm(elem, scale=scale, bias=bias)
+    probs = builder.softmax(normed, axis=-1)
+    total = builder.sum(probs)
+    graph = fuse_elementwise(builder.build(total))
+    source = generate_cuda_source(graph)
+    assert "__shfl_down_sync" in source
+    assert "__shared__" in source
+    assert "__syncthreads()" in source
+    assert "rsqrtf(" in source
+    assert "sqrtf(" in source
+    assert "v_sub_0" in source or " - " in source
+    assert " / " in source
+
+
+def test_codegen_handles_empty_softmax_layernorm_and_zero_dim_sum():
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 0, 3), dtype=DType.FLOAT64)
+    s = builder.softmax(x, axis=1)
+    ln = builder.layernorm(s, axis=1)
+    sm = builder.sum(ln, axis=1)
+    source = generate_cuda_source(builder.build(sm))
+    assert "% 0" not in source
+    assert "return;" in source
+
+    b2 = GraphBuilder()
+    z = b2.input("z", (2, 0, 3))
+    z_sum = b2.sum(z, axis=1)
+    z_src = generate_cuda_source(b2.build(z_sum))
+    assert "static_cast<float>(0)" in z_src

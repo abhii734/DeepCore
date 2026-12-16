@@ -103,12 +103,13 @@ uv run deepcore benchmark \
 
 ## Supported operations
 
-| Operation | Static inference | NumPy | CUDA fallback | Elementwise fusion |
+| Operation | Static inference | NumPy | CUDA fallback / kernel | Elementwise fusion |
 |---|---:|---:|---:|---:|
-| `add`, `mul` with broadcasting | Yes | Yes | Yes | Yes |
-| `relu`, `exp`, `tanh`, `neg` | Yes | Yes | Yes | Yes |
+| `add`, `sub`, `mul`, `div` with broadcasting | Yes | Yes | Yes | Yes |
+| `relu`, `exp`, `tanh`, `neg`, `sqrt` | Yes | Yes | Yes | Yes |
 | Rank-2 `matmul` | Yes | Yes | Yes | Region boundary |
-| Full/one-axis `sum` | Yes | Yes | Yes | Region boundary |
+| `reshape`, `transpose` | Yes | Yes | Yes | Region boundary |
+| Full/one-axis `sum`, `softmax`, `layernorm` | Yes | Yes | Warp/shared-memory kernel | Region boundary |
 | `FUSED` region | Nested validation | Interpreted | Generated kernel | — |
 
 CUDA code generation currently supports `float32` and `float64`. NumPy also accepts `float16`; unsupported CUDA dtypes fail explicitly rather than silently casting.

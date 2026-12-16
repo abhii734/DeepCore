@@ -106,3 +106,41 @@ def test_zero_sized_tensors_execute():
 def test_unknown_backend_has_actionable_error(elementwise_graph):
     with pytest.raises(ValueError, match="Unknown backend"):
         compile_graph(elementwise_graph, backend="made-up")
+
+
+def test_modern_ops_and_transformer_style_block():
+    rng = np.random.default_rng(7)
+    builder = GraphBuilder()
+    x = builder.input("x", (2, 3, 4))
+    y = builder.input("y", (4,))
+    scale = builder.input("scale", (4,))
+    bias = builder.input("bias", (4,))
+    proj = builder.constant(rng.normal(size=(4, 4)).astype(np.float32), name="proj")
+
+    shifted = builder.sqrt(
+        builder.add(builder.sub(x, y), builder.constant(np.array(10.0, dtype=np.float32)))
+    )
+    divided = builder.div(shifted, builder.constant(np.array(2.0, dtype=np.float32)))
+    normed = builder.layernorm(divided, scale=scale, bias=bias, axis=-1, eps=1e-5)
+    flat = builder.reshape(normed, (-1, 4))
+    logits = builder.matmul(flat, proj)
+    transposed = builder.transpose(logits, (1, 0))
+    probs = builder.softmax(transposed, axis=0)
+    graph = builder.build(probs, builder.layernorm(divided, axis=1))
+
+    inputs = {
+        "x": rng.uniform(0.0, 2.0, size=(2, 3, 4)).astype(np.float32),
+        "y": rng.uniform(-0.5, 0.5, size=(4,)).astype(np.float32),
+        "scale": rng.uniform(0.5, 1.5, size=(4,)).astype(np.float32),
+        "bias": rng.uniform(-0.2, 0.2, size=(4,)).astype(np.float32),
+    }
+    expected = evaluate_graph(graph, inputs)
+    actual = compile_graph(graph, optimize=True).run(inputs)
+    assert_outputs_close(actual, expected)
+
+    # Empty softmax and layernorm tensors must also execute without failing.
+    eb = GraphBuilder()
+    ex = eb.input("x", (0, 4))
+    eg = eb.build(eb.softmax(eb.layernorm(ex)))
+    eres = compile_graph(eg, optimize=True).run({"x": np.empty((0, 4), dtype=np.float32)})
+    assert eres[next(iter(eres))].shape == (0, 4)

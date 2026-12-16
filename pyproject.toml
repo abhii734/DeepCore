@@ -25,13 +25,16 @@ classifiers = [
 dependencies = ["numpy>=2.0"]
 
 [project.optional-dependencies]
-gpu = ["cupy-cuda12x>=13.0"]
+gpu = ["cupy-cuda12x[ctk]>=13.0"]
+onnx = ["onnx>=1.16"]
 
 [project.scripts]
 deepcore = "deepcore.cli:main"
 
 [dependency-groups]
 dev = [
+  "onnx>=1.16",
+  "onnxruntime>=1.18",
   "pytest>=8.3",
   "pytest-cov>=6.0",
   "ruff>=0.9",

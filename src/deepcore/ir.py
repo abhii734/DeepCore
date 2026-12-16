@@ -56,17 +56,26 @@ class Op(StrEnum):
     INPUT = "input"
     CONSTANT = "constant"
     ADD = "add"
+    SUB = "sub"
     MUL = "mul"
+    DIV = "div"
     RELU = "relu"
     EXP = "exp"
     TANH = "tanh"
     NEG = "neg"
+    SQRT = "sqrt"
     MATMUL = "matmul"
+    RESHAPE = "reshape"
+    TRANSPOSE = "transpose"
     SUM = "sum"
+    SOFTMAX = "softmax"
+    LAYERNORM = "layernorm"
     FUSED = "fused"
 
 
-ELEMENTWISE_OPS = frozenset({Op.ADD, Op.MUL, Op.RELU, Op.EXP, Op.TANH, Op.NEG})
+ELEMENTWISE_OPS = frozenset(
+    {Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.RELU, Op.EXP, Op.TANH, Op.NEG, Op.SQRT}
+)
 _NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -116,6 +125,60 @@ def _require_same_dtype(op: Op, input_types: tuple[TensorType, ...]) -> DType:
     return dtype
 
 
+def _validate_axis(op: Op, axis: Any, rank: int) -> int:
+    if isinstance(axis, bool) or not isinstance(axis, Integral):
+        raise GraphValidationError(f"{op.value} axis must be an integer")
+    if rank == 0 or not -rank <= axis < rank:
+        raise GraphValidationError(f"{op.value} axis {axis} is invalid for rank {rank}")
+    return int(axis) % rank
+
+
+def _infer_reshape(input_type: TensorType, attributes: Mapping[str, Any]) -> TensorType:
+    shape = attributes.get("shape")
+    if not isinstance(shape, (tuple, list)):
+        raise GraphValidationError("reshape requires a target shape tuple")
+    target = TensorType(tuple(shape), input_type.dtype)
+    if target.size != input_type.size:
+        raise GraphValidationError(
+            f"reshape cannot convert shape {input_type.shape} to {target.shape}"
+        )
+    return target
+
+
+def _infer_transpose(input_type: TensorType, attributes: Mapping[str, Any]) -> TensorType:
+    rank = len(input_type.shape)
+    axes = attributes.get("axes")
+    if axes is None:
+        perm = tuple(reversed(range(rank)))
+    else:
+        if not isinstance(axes, (tuple, list)) or len(axes) != rank:
+            raise GraphValidationError(f"transpose axes must have length {rank}")
+        perm = tuple(_validate_axis(Op.TRANSPOSE, axis, rank) for axis in axes)
+        if len(set(perm)) != rank:
+            raise GraphValidationError(f"transpose axes {axes!r} must be a permutation")
+    return TensorType(tuple(input_type.shape[axis] for axis in perm), input_type.dtype)
+
+
+def _infer_layernorm(
+    input_types: tuple[TensorType, ...], attributes: Mapping[str, Any]
+) -> TensorType:
+    if not 1 <= len(input_types) <= 3:
+        raise GraphValidationError(f"layernorm expects 1 to 3 inputs, got {len(input_types)}")
+    _require_same_dtype(Op.LAYERNORM, input_types)
+    x_type = input_types[0]
+    norm_axis = _validate_axis(Op.LAYERNORM, attributes.get("axis", -1), len(x_type.shape))
+    norm_dim = x_type.shape[norm_axis]
+    for param_type in input_types[1:]:
+        if param_type.shape != (norm_dim,):
+            raise GraphValidationError(
+                f"layernorm parameter shape {param_type.shape} must match ({norm_dim},)"
+            )
+    eps = attributes.get("eps", 1e-5)
+    if isinstance(eps, bool) or not isinstance(eps, Real) or float(eps) <= 0:
+        raise GraphValidationError("layernorm eps must be a positive real number")
+    return x_type
+
+
 def infer_output_type(
     op: Op,
     input_types: tuple[TensorType, ...],
@@ -125,12 +188,12 @@ def infer_output_type(
 
     op = Op(op)
     attributes = attrs or {}
-    if op in {Op.ADD, Op.MUL}:
+    if op in {Op.ADD, Op.SUB, Op.MUL, Op.DIV}:
         _require_arity(op, input_types, 2)
         dtype = _require_same_dtype(op, input_types)
         shape = broadcast_shape(input_types[0].shape, input_types[1].shape)
         return TensorType(shape, dtype)
-    if op in {Op.RELU, Op.EXP, Op.TANH, Op.NEG}:
+    if op in {Op.RELU, Op.EXP, Op.TANH, Op.NEG, Op.SQRT}:
         _require_arity(op, input_types, 1)
         return input_types[0]
     if op is Op.MATMUL:
@@ -144,6 +207,12 @@ def infer_output_type(
                 f"matmul inner dimensions differ: {left.shape} and {right.shape}"
             )
         return TensorType((left.shape[0], right.shape[1]), dtype)
+    if op is Op.RESHAPE:
+        _require_arity(op, input_types, 1)
+        return _infer_reshape(input_types[0], attributes)
+    if op is Op.TRANSPOSE:
+        _require_arity(op, input_types, 1)
+        return _infer_transpose(input_types[0], attributes)
     if op is Op.SUM:
         _require_arity(op, input_types, 1)
         input_type = input_types[0]
@@ -155,17 +224,19 @@ def infer_output_type(
         if axis is None:
             shape = (1,) * rank if keepdims else ()
         else:
-            if isinstance(axis, bool) or not isinstance(axis, Integral):
-                raise GraphValidationError("sum axis must be an integer or null")
-            if rank == 0 or not -rank <= axis < rank:
-                raise GraphValidationError(f"sum axis {axis} is invalid for rank {rank}")
-            normalized_axis = int(axis) % rank
+            normalized_axis = _validate_axis(Op.SUM, axis, rank)
             shape = tuple(
                 1 if keepdims and index == normalized_axis else dimension
                 for index, dimension in enumerate(input_type.shape)
                 if keepdims or index != normalized_axis
             )
         return TensorType(shape, input_type.dtype)
+    if op is Op.SOFTMAX:
+        _require_arity(op, input_types, 1)
+        _validate_axis(Op.SOFTMAX, attributes.get("axis", -1), len(input_types[0].shape))
+        return input_types[0]
+    if op is Op.LAYERNORM:
+        return _infer_layernorm(input_types, attributes)
     raise GraphValidationError(f"{op.value} has no standalone type-inference rule")
 
 
@@ -336,6 +407,10 @@ def _node_from_dict(payload: Mapping[str, Any]) -> Node:
     attrs = dict(payload.get("attrs", {}))
     if "data" in attrs:
         attrs["data"] = tuple(attrs["data"])
+    if "shape" in attrs:
+        attrs["shape"] = tuple(attrs["shape"])
+    if "axes" in attrs and attrs["axes"] is not None:
+        attrs["axes"] = tuple(attrs["axes"])
     if "operations" in attrs:
         attrs["operations"] = tuple(_node_from_dict(operation) for operation in attrs["operations"])
     output_type = payload["output_type"]

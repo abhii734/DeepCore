@@ -111,6 +111,20 @@ def _benchmark(args: argparse.Namespace) -> int:
         synchronize=synchronize,
     )
     payload = result.to_dict()
+    event_result = None
+    if args.backend == "cuda":
+        cuda_baseline = cast(Any, baseline)
+        cuda_optimized = cast(Any, optimized)
+        device_inputs = cuda_optimized.prepare_inputs(inputs)
+        event_result = benchmark_pair(
+            lambda: cuda_baseline.run_device(device_inputs),
+            lambda: cuda_optimized.run_device(device_inputs),
+            warmup=args.warmup,
+            repeats=args.repeat,
+            synchronize=synchronize,
+            timer=cuda_optimized.measure_event_ms,
+        )
+        payload["cuda_events"] = event_result.to_dict()
     payload["metadata"] = _metadata(args.backend, args.width, args.batch, baseline, optimized)
     content = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     _write_text(args.output, content)
@@ -121,6 +135,16 @@ def _benchmark(args: argparse.Namespace) -> int:
         f"optimized_median_ms={result.optimized.median_ms:.6f}"
     )
     print(f"speedup={result.speedup:.3f}x" if result.speedup is not None else "speedup=n/a")
+    if event_result is not None:
+        print(
+            f"cuda_events_baseline_median_ms={event_result.baseline.median_ms:.6f} "
+            f"cuda_events_optimized_median_ms={event_result.optimized.median_ms:.6f}"
+        )
+        print(
+            f"cuda_events_speedup={event_result.speedup:.3f}x"
+            if event_result.speedup is not None
+            else "cuda_events_speedup=n/a"
+        )
     return 0
 
 

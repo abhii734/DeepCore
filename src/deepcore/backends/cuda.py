@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import numpy as np
 
 from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
-from .cuda_codegen import cuda_kernel_name, generate_cuda_source
+from .cuda_codegen import CUSTOM_KERNEL_OPS, cuda_kernel_name, generate_cuda_source
 
 
 def _load_cupy() -> Any:
@@ -31,6 +32,8 @@ def _load_cupy() -> Any:
 
 
 class CudaBackend:
+    """Compiled CUDA execution backend using NVRTC kernels and CuPy buffers."""
+
     def __init__(self, graph: Graph) -> None:
         self.cp = _load_cupy()
         self.graph = graph
@@ -44,15 +47,17 @@ class CudaBackend:
                     node.attrs["data"], dtype=np.dtype(node.output_type.dtype.value)
                 ).reshape(node.output_type.shape)
                 self._constants[node.id] = self.cp.asarray(host)
-        if any(node.op is Op.FUSED for node in graph.nodes):
+        if any(node.op in CUSTOM_KERNEL_OPS for node in graph.nodes):
             self._module = self.cp.RawModule(code=self.source, options=("--std=c++11",))
             self._kernels = {
                 node.id: self._module.get_function(cuda_kernel_name(node.id))
                 for node in graph.nodes
-                if node.op is Op.FUSED
+                if node.op in CUSTOM_KERNEL_OPS
             }
 
-    def _normalize_inputs(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    def prepare_inputs(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate inputs and stage them onto the current CUDA device."""
+
         expected = set(self.graph.inputs)
         provided = set(inputs)
         missing = sorted(expected - provided)
@@ -76,6 +81,50 @@ class CudaBackend:
             normalized[name] = array
         return normalized
 
+    def _launch_slice_kernel(self, node: Any, values: Mapping[str, Any], out: Any) -> Any:
+        x_type = self.graph.node(node.inputs[0]).output_type
+        if x_type.size == 0:
+            return out
+        if x_type.size > np.iinfo(np.int32).max:
+            raise OverflowError("Generated CUDA kernels currently require fewer than 2^31 elements")
+        norm_axis = int(node.attrs.get("axis", -1)) % len(x_type.shape)
+        outer = math.prod(x_type.shape[:norm_axis])
+        inner = math.prod(x_type.shape[norm_axis + 1 :])
+        num_slices = outer * inner
+        grid_size = min(num_slices, 65_535)
+        arguments = (*(values[input_id] for input_id in node.inputs), out, np.int32(num_slices))
+        self._kernels[node.id]((grid_size,), (256,), arguments)
+        return out
+
+    def _launch_sum_kernel(self, node: Any, values: Mapping[str, Any], out: Any) -> Any:
+        x_type = self.graph.node(node.inputs[0]).output_type
+        if x_type.size > np.iinfo(np.int32).max:
+            raise OverflowError("Generated CUDA kernels currently require fewer than 2^31 elements")
+        axis = node.attrs.get("axis")
+        if axis is None:
+            if x_type.size == 0:
+                out.fill(0)
+                return out
+            self._kernels[node.id](
+                (1,), (256,), (values[node.inputs[0]], out, np.int32(x_type.size))
+            )
+            return out
+        if node.output_type.size == 0:
+            return out
+        norm_axis = int(axis) % len(x_type.shape)
+        num_slices = math.prod(x_type.shape[:norm_axis]) * math.prod(x_type.shape[norm_axis + 1 :])
+        block_size = 256
+        grid_size = min(
+            (num_slices + block_size - 1) // block_size
+            if x_type.shape[norm_axis] == 0
+            else num_slices,
+            65_535,
+        )
+        self._kernels[node.id](
+            (grid_size,), (block_size,), (values[node.inputs[0]], out, np.int32(num_slices))
+        )
+        return out
+
     def _execute(self, node: Any, values: Mapping[str, Any], out: Any) -> Any:
         cp = self.cp
         if node.op is Op.FUSED:
@@ -95,32 +144,41 @@ class CudaBackend:
             )
             self._kernels[node.id]((grid_size,), (block_size,), arguments)
             return out
+        if node.op in {Op.SOFTMAX, Op.LAYERNORM}:
+            return self._launch_slice_kernel(node, values, out)
+        if node.op is Op.SUM:
+            return self._launch_sum_kernel(node, values, out)
         operands = [values[input_id] for input_id in node.inputs]
-        if node.op is Op.ADD:
-            return cp.add(operands[0], operands[1], out=out)
-        if node.op is Op.MUL:
-            return cp.multiply(operands[0], operands[1], out=out)
+        binary_ops = {
+            Op.ADD: cp.add,
+            Op.SUB: cp.subtract,
+            Op.MUL: cp.multiply,
+            Op.DIV: cp.divide,
+        }
+        if node.op in binary_ops:
+            return binary_ops[node.op](operands[0], operands[1], out=out)
         if node.op is Op.RELU:
             return cp.maximum(operands[0], 0, out=out)
-        if node.op is Op.EXP:
-            return cp.exp(operands[0], out=out)
-        if node.op is Op.TANH:
-            return cp.tanh(operands[0], out=out)
-        if node.op is Op.NEG:
-            return cp.negative(operands[0], out=out)
+        unary_ops = {
+            Op.EXP: cp.exp,
+            Op.TANH: cp.tanh,
+            Op.NEG: cp.negative,
+            Op.SQRT: cp.sqrt,
+        }
+        if node.op in unary_ops:
+            return unary_ops[node.op](operands[0], out=out)
         if node.op is Op.MATMUL:
             return cp.matmul(operands[0], operands[1], out=out)
-        if node.op is Op.SUM:
-            return cp.sum(
-                operands[0],
-                axis=node.attrs.get("axis"),
-                keepdims=node.attrs.get("keepdims", False),
-                out=out,
-            )
+        if node.op is Op.RESHAPE:
+            return cp.reshape(operands[0], node.output_type.shape)
+        if node.op is Op.TRANSPOSE:
+            return cp.transpose(operands[0], axes=node.attrs.get("axes"))
         raise ValueError(f"Unsupported CUDA operation {node.op.value}")
 
-    def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
-        values = self._normalize_inputs(inputs)
+    def run_device(self, device_inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute using already-staged device inputs without host-to-device copies."""
+
+        values = dict(device_inputs)
         values.update(self._constants)
         buffers: dict[int, Any] = {}
         for node in self.graph.nodes:
@@ -139,5 +197,19 @@ class CudaBackend:
             values[node.id] = destination
         return {output: values[output].copy() for output in self.graph.outputs}
 
+    def run(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run_device(self.prepare_inputs(inputs))
+
+    def measure_event_ms(self, call: Callable[[], Any]) -> float:
+        """Measure one GPU invocation in milliseconds using CUDA stream events."""
+
+        start = self.cp.cuda.Event()
+        end = self.cp.cuda.Event()
+        start.record()
+        call()
+        end.record()
+        end.synchronize()
+        return float(self.cp.cuda.get_elapsed_time(start, end))
+
     def synchronize(self) -> None:
-        self.cp.cuda.Stream.current.synchronize()
+        self.cp.cuda.get_current_stream().synchronize()

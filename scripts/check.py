@@ -22,7 +22,8 @@ def main() -> None:
     if uv is None:
         raise SystemExit("uv is required: https://docs.astral.sh/uv/getting-started/installation/")
 
-    run([uv, "sync"])
+    sync_cmd = [uv, "sync", "--extra", "gpu"] if args.cuda else [uv, "sync"]
+    run(sync_cmd)
     run([uv, "run", "ruff", "format"])
     run([uv, "run", "ruff", "check"])
     run([uv, "run", "ty", "check"])

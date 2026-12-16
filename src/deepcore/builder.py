@@ -92,8 +92,14 @@ class GraphBuilder:
     def add(self, left: str, right: str, name: str | None = None) -> str:
         return self._insert(Op.ADD, (left, right), None, name)
 
+    def sub(self, left: str, right: str, name: str | None = None) -> str:
+        return self._insert(Op.SUB, (left, right), None, name)
+
     def mul(self, left: str, right: str, name: str | None = None) -> str:
         return self._insert(Op.MUL, (left, right), None, name)
+
+    def div(self, left: str, right: str, name: str | None = None) -> str:
+        return self._insert(Op.DIV, (left, right), None, name)
 
     def relu(self, value: str, name: str | None = None) -> str:
         return self._insert(Op.RELU, (value,), None, name)
@@ -107,8 +113,44 @@ class GraphBuilder:
     def neg(self, value: str, name: str | None = None) -> str:
         return self._insert(Op.NEG, (value,), None, name)
 
+    def sqrt(self, value: str, name: str | None = None) -> str:
+        return self._insert(Op.SQRT, (value,), None, name)
+
     def matmul(self, left: str, right: str, name: str | None = None) -> str:
         return self._insert(Op.MATMUL, (left, right), None, name)
+
+    def reshape(
+        self, value: str, shape: tuple[int, ...] | list[int], name: str | None = None
+    ) -> str:
+        if value not in self._by_id:
+            raise GraphValidationError(f"Unknown builder input {value!r}")
+        dims = list(shape)
+        if -1 in dims:
+            if dims.count(-1) > 1:
+                raise GraphValidationError("reshape allows at most one -1 dimension")
+            known = 1
+            for dim in dims:
+                if dim != -1:
+                    known *= dim
+            total = self._by_id[value].output_type.size
+            if known <= 0 or total % known != 0:
+                raise GraphValidationError(
+                    f"Cannot infer -1 dimension for size {total} and shape {tuple(dims)}"
+                )
+            dims[dims.index(-1)] = total // known
+        return self._insert(Op.RESHAPE, (value,), {"shape": tuple(dims)}, name)
+
+    def transpose(
+        self,
+        value: str,
+        axes: tuple[int, ...] | list[int] | None = None,
+        name: str | None = None,
+    ) -> str:
+        if value not in self._by_id:
+            raise GraphValidationError(f"Unknown builder input {value!r}")
+        rank = len(self._by_id[value].output_type.shape)
+        resolved = tuple(reversed(range(rank))) if axes is None else tuple(axes)
+        return self._insert(Op.TRANSPOSE, (value,), {"axes": resolved}, name)
 
     def sum(
         self,
@@ -123,6 +165,24 @@ class GraphBuilder:
             {"axis": axis, "keepdims": keepdims},
             name,
         )
+
+    def softmax(self, value: str, axis: int = -1, name: str | None = None) -> str:
+        return self._insert(Op.SOFTMAX, (value,), {"axis": axis}, name)
+
+    def layernorm(
+        self,
+        value: str,
+        scale: str | None = None,
+        bias: str | None = None,
+        *,
+        axis: int = -1,
+        eps: float = 1e-5,
+        name: str | None = None,
+    ) -> str:
+        if bias is not None and scale is None:
+            raise GraphValidationError("layernorm bias requires scale")
+        inputs = tuple(item for item in (value, scale, bias) if item is not None)
+        return self._insert(Op.LAYERNORM, inputs, {"axis": axis, "eps": float(eps)}, name)
 
     def build(self, *outputs: str) -> Graph:
         return Graph(self._nodes, outputs)

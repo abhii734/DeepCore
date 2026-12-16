@@ -41,6 +41,28 @@ def normalize_numpy_inputs(graph: Graph, inputs: Mapping[str, Any]) -> dict[str,
     return normalized
 
 
+def _copy_into(result: np.ndarray, out: np.ndarray | None) -> np.ndarray:
+    if out is None:
+        return result
+    out[...] = result
+    return out
+
+
+_BINARY_UFUNCS: dict[Op, Any] = {
+    Op.ADD: np.add,
+    Op.SUB: np.subtract,
+    Op.MUL: np.multiply,
+    Op.DIV: np.divide,
+}
+
+_UNARY_UFUNCS: dict[Op, Any] = {
+    Op.EXP: np.exp,
+    Op.TANH: np.tanh,
+    Op.NEG: np.negative,
+    Op.SQRT: np.sqrt,
+}
+
+
 def evaluate_node(
     node: Node,
     values: Mapping[str, np.ndarray],
@@ -51,20 +73,18 @@ def evaluate_node(
     if node.op is Op.FUSED:
         return _evaluate_fused(node, values, out)
     operands = [values[input_id] for input_id in node.inputs]
-    if node.op is Op.ADD:
-        return np.add(operands[0], operands[1], out=out)
-    if node.op is Op.MUL:
-        return np.multiply(operands[0], operands[1], out=out)
+    if node.op in _BINARY_UFUNCS:
+        return _BINARY_UFUNCS[node.op](operands[0], operands[1], out=out)
     if node.op is Op.RELU:
         return np.maximum(operands[0], 0, out=out)
-    if node.op is Op.EXP:
-        return np.exp(operands[0], out=out)
-    if node.op is Op.TANH:
-        return np.tanh(operands[0], out=out)
-    if node.op is Op.NEG:
-        return np.negative(operands[0], out=out)
+    if node.op in _UNARY_UFUNCS:
+        return _UNARY_UFUNCS[node.op](operands[0], out=out)
     if node.op is Op.MATMUL:
         return np.matmul(operands[0], operands[1], out=out)
+    if node.op is Op.RESHAPE:
+        return _copy_into(np.reshape(operands[0], node.output_type.shape), out)
+    if node.op is Op.TRANSPOSE:
+        return _copy_into(np.transpose(operands[0], axes=node.attrs.get("axes")), out)
     if node.op is Op.SUM:
         return np.sum(
             operands[0],
@@ -72,6 +92,34 @@ def evaluate_node(
             keepdims=node.attrs.get("keepdims", False),
             out=out,
         )
+    if node.op is Op.SOFTMAX:
+        if node.output_type.size == 0:
+            return (
+                out
+                if out is not None
+                else np.empty(node.output_type.shape, dtype=operands[0].dtype)
+            )
+        axis = int(node.attrs.get("axis", -1))
+        shifted = operands[0] - np.max(operands[0], axis=axis, keepdims=True)
+        exps = np.exp(shifted)
+        probs = exps / np.sum(exps, axis=axis, keepdims=True)
+        return _copy_into(probs, out)
+    if node.op is Op.LAYERNORM:
+        x = operands[0]
+        if node.output_type.size == 0:
+            return out if out is not None else np.empty(node.output_type.shape, dtype=x.dtype)
+        norm_axis = int(node.attrs.get("axis", -1)) % len(x.shape)
+        eps = np.asarray(node.attrs.get("eps", 1e-5), dtype=x.dtype)
+        mean = np.mean(x, axis=norm_axis, keepdims=True)
+        centered = x - mean
+        var = np.mean(centered * centered, axis=norm_axis, keepdims=True)
+        normalized = centered / np.sqrt(var + eps)
+        param_shape = tuple(dim if index == norm_axis else 1 for index, dim in enumerate(x.shape))
+        if len(operands) >= 2:
+            normalized = normalized * operands[1].reshape(param_shape)
+        if len(operands) == 3:
+            normalized = normalized + operands[2].reshape(param_shape)
+        return _copy_into(normalized, out)
     raise ValueError(f"{node.op.value} is evaluated directly and has no execution rule")
 
 

@@ -37,3 +37,27 @@ def test_pair_comparison_is_json_serializable():
     assert payload["optimized"]["samples_ms"]
     assert payload["speedup"] is None or payload["speedup"] > 0
     json.dumps(payload, allow_nan=False)
+
+
+def test_measure_and_pair_accept_custom_timer():
+    calls = []
+    stats = measure(
+        lambda: calls.append("run"),
+        warmup=1,
+        repeats=3,
+        synchronize=lambda: calls.append("sync"),
+        timer=lambda fn: (fn(), 1.25)[1],
+    )
+    assert stats.samples_ms == (1.25, 1.25, 1.25)
+    assert calls == ["run", "sync", "run", "run", "run"]
+
+    pair = benchmark_pair(
+        lambda: "base",
+        lambda: "opt",
+        warmup=1,
+        repeats=2,
+        timer=lambda fn: 2.0 if fn() == "base" else 1.0,
+    )
+    assert pair.baseline.median_ms == 2.0
+    assert pair.optimized.median_ms == 1.0
+    assert pair.speedup == 2.0

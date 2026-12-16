@@ -1,6 +1,8 @@
-"""Deterministic CUDA C++ generation for fused elementwise regions."""
+"""Deterministic CUDA C++ generation for fused elementwise and reduction kernels."""
 
 from __future__ import annotations
+
+import math
 
 from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
 
@@ -67,12 +69,19 @@ def _emit_external_input(
     return lines
 
 
+_BINARY_EXPRESSIONS: dict[Op, str] = {
+    Op.ADD: "+",
+    Op.SUB: "-",
+    Op.MUL: "*",
+    Op.DIV: "/",
+}
+
+
 def _operation_expression(operation: Node, operands: list[str], dtype: DType) -> str:
     suffix = "f" if dtype is DType.FLOAT32 else ""
-    if operation.op is Op.ADD:
-        return f"{operands[0]} + {operands[1]}"
-    if operation.op is Op.MUL:
-        return f"{operands[0]} * {operands[1]}"
+    if operation.op in _BINARY_EXPRESSIONS:
+        operator = _BINARY_EXPRESSIONS[operation.op]
+        return f"{operands[0]} {operator} {operands[1]}"
     if operation.op is Op.RELU:
         value = operands[0]
         return f"isnan({value}) ? {value} : fmax{suffix}({value}, 0.0{suffix})"
@@ -82,10 +91,82 @@ def _operation_expression(operation: Node, operands: list[str], dtype: DType) ->
         return f"tanh{suffix}({operands[0]})"
     if operation.op is Op.NEG:
         return f"-{operands[0]}"
+    if operation.op is Op.SQRT:
+        return f"sqrt{suffix}({operands[0]})"
     raise GraphValidationError(f"Unsupported fused CUDA operation {operation.op.value}")
 
 
-def _emit_kernel(graph: Graph, node: Node) -> list[str]:
+def _emit_reduction_helpers() -> list[str]:
+    return [
+        "template <typename T>",
+        "__device__ __forceinline__ T _nan_max(T a, T b) {",
+        "  return isnan(a) ? a : (isnan(b) ? b : (a > b ? a : b));",
+        "}",
+        "",
+        "template <typename T>",
+        "__device__ __forceinline__ T _warp_reduce_sum(T val) {",
+        "  for (int offset = 16; offset > 0; offset >>= 1) {",
+        "    val += __shfl_down_sync(0xffffffffu, val, offset);",
+        "  }",
+        "  return val;",
+        "}",
+        "",
+        "template <typename T>",
+        "__device__ __forceinline__ T _warp_reduce_max(T val) {",
+        "  for (int offset = 16; offset > 0; offset >>= 1) {",
+        "    val = _nan_max(val, __shfl_down_sync(0xffffffffu, val, offset));",
+        "  }",
+        "  return val;",
+        "}",
+        "",
+        "template <typename T>",
+        "__device__ __forceinline__ T _block_reduce_sum(T val) {",
+        "  __shared__ T shared[32];",
+        "  const int lane = threadIdx.x & 31;",
+        "  const int warp_id = threadIdx.x >> 5;",
+        "  const int num_warps = (blockDim.x + 31) >> 5;",
+        "  val = _warp_reduce_sum(val);",
+        "  if (lane == 0) {",
+        "    shared[warp_id] = val;",
+        "  }",
+        "  __syncthreads();",
+        "  if (warp_id == 0) {",
+        "    T warp_val = (lane < num_warps) ? shared[lane] : static_cast<T>(0);",
+        "    warp_val = _warp_reduce_sum(warp_val);",
+        "    if (lane == 0) {",
+        "      shared[0] = warp_val;",
+        "    }",
+        "  }",
+        "  __syncthreads();",
+        "  return shared[0];",
+        "}",
+        "",
+        "template <typename T>",
+        "__device__ __forceinline__ T _block_reduce_max(T val) {",
+        "  __shared__ T shared[32];",
+        "  const int lane = threadIdx.x & 31;",
+        "  const int warp_id = threadIdx.x >> 5;",
+        "  const int num_warps = (blockDim.x + 31) >> 5;",
+        "  val = _warp_reduce_max(val);",
+        "  if (lane == 0) {",
+        "    shared[warp_id] = val;",
+        "  }",
+        "  __syncthreads();",
+        "  if (warp_id == 0) {",
+        "    T warp_val = (lane < num_warps) ? shared[lane] : shared[0];",
+        "    warp_val = _warp_reduce_max(warp_val);",
+        "    if (lane == 0) {",
+        "      shared[0] = warp_val;",
+        "    }",
+        "  }",
+        "  __syncthreads();",
+        "  return shared[0];",
+        "}",
+        "",
+    ]
+
+
+def _emit_fused_kernel(graph: Graph, node: Node) -> list[str]:
     cuda_type = _cuda_type(node.output_type.dtype)
     parameters = [
         f"const {_cuda_type(graph.node(input_id).output_type.dtype)}* input_{index}"
@@ -109,18 +190,190 @@ def _emit_kernel(graph: Graph, node: Node) -> list[str]:
     return lines
 
 
+def _emit_softmax_kernel(graph: Graph, node: Node) -> list[str]:
+    input_type = graph.node(node.inputs[0]).output_type
+    cuda_type = _cuda_type(input_type.dtype)
+    suffix = "f" if input_type.dtype is DType.FLOAT32 else ""
+    norm_axis = int(node.attrs.get("axis", -1)) % len(input_type.shape)
+    axis_dim = input_type.shape[norm_axis]
+    inner = math.prod(input_type.shape[norm_axis + 1 :])
+    lines = [
+        f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+        f"    const {cuda_type}* input_0, {cuda_type}* out, int num_slices) {{",
+    ]
+    if axis_dim == 0 or input_type.size == 0:
+        lines.extend(["  return;", "}", ""])
+        return lines
+    lines.extend(
+        [
+            "  for (int slice = blockIdx.x; slice < num_slices; slice += gridDim.x) {",
+            f"    const int outer_idx = slice / {inner};",
+            f"    const int inner_idx = slice % {inner};",
+            f"    const int base = outer_idx * {axis_dim * inner} + inner_idx;",
+            f"    {cuda_type} local_max = input_0[base];",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      local_max = _nan_max(local_max, input_0[base + k * {inner}]);",
+            "    }",
+            "    const " + cuda_type + " row_max = _block_reduce_max(local_max);",
+            f"    {cuda_type} local_sum = static_cast<{cuda_type}>(0);",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      local_sum += exp{suffix}(input_0[base + k * {inner}] - row_max);",
+            "    }",
+            "    const " + cuda_type + " row_sum = _block_reduce_sum(local_sum);",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      out[base + k * {inner}] = exp{suffix}(input_0[base + k * {inner}] - row_max) / row_sum;",
+            "    }",
+            "  }",
+            "}",
+            "",
+        ]
+    )
+    return lines
+
+
+def _emit_layernorm_kernel(graph: Graph, node: Node) -> list[str]:
+    x_type = graph.node(node.inputs[0]).output_type
+    cuda_type = _cuda_type(x_type.dtype)
+    suffix = "f" if x_type.dtype is DType.FLOAT32 else ""
+    norm_axis = int(node.attrs.get("axis", -1)) % len(x_type.shape)
+    axis_dim = x_type.shape[norm_axis]
+    inner = math.prod(x_type.shape[norm_axis + 1 :])
+    eps = float(node.attrs.get("eps", 1e-5))
+    parameters = [f"const {cuda_type}* input_0"]
+    if len(node.inputs) >= 2:
+        parameters.append(f"const {cuda_type}* scale")
+    if len(node.inputs) == 3:
+        parameters.append(f"const {cuda_type}* bias")
+    parameters.extend([f"{cuda_type}* out", "int num_slices"])
+    lines = [
+        f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+        "    " + ", ".join(parameters) + ") {",
+    ]
+    if axis_dim == 0 or x_type.size == 0:
+        lines.extend(["  return;", "}", ""])
+        return lines
+    value_expr = f"(input_0[base + k * {inner}] - mean) * inv_std"
+    if len(node.inputs) >= 2:
+        value_expr = f"({value_expr}) * scale[k]"
+    if len(node.inputs) == 3:
+        value_expr = f"({value_expr}) + bias[k]"
+    lines.extend(
+        [
+            "  for (int slice = blockIdx.x; slice < num_slices; slice += gridDim.x) {",
+            f"    const int outer_idx = slice / {inner};",
+            f"    const int inner_idx = slice % {inner};",
+            f"    const int base = outer_idx * {axis_dim * inner} + inner_idx;",
+            f"    {cuda_type} local_sum = static_cast<{cuda_type}>(0);",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      local_sum += input_0[base + k * {inner}];",
+            "    }",
+            f"    const {cuda_type} mean = _block_reduce_sum(local_sum) / static_cast<{cuda_type}>({axis_dim});",
+            f"    {cuda_type} local_var = static_cast<{cuda_type}>(0);",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      const {cuda_type} diff = input_0[base + k * {inner}] - mean;",
+            "      local_var += diff * diff;",
+            "    }",
+            f"    const {cuda_type} var = _block_reduce_sum(local_var) / static_cast<{cuda_type}>({axis_dim});",
+            f"    const {cuda_type} inv_std = rsqrt{suffix}(var + static_cast<{cuda_type}>({eps!r}));",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      out[base + k * {inner}] = {value_expr};",
+            "    }",
+            "  }",
+            "}",
+            "",
+        ]
+    )
+    return lines
+
+
+def _emit_sum_kernel(graph: Graph, node: Node) -> list[str]:
+    input_type = graph.node(node.inputs[0]).output_type
+    cuda_type = _cuda_type(input_type.dtype)
+    axis = node.attrs.get("axis")
+    if axis is None:
+        lines = [
+            f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+            f"    const {cuda_type}* input_0, {cuda_type}* out, int n) {{",
+            f"  {cuda_type} local_sum = static_cast<{cuda_type}>(0);",
+            "  for (int i = threadIdx.x; i < n; i += blockDim.x) {",
+            "    local_sum += input_0[i];",
+            "  }",
+            f"  const {cuda_type} total = _block_reduce_sum(local_sum);",
+            "  if (threadIdx.x == 0) {",
+            "    out[0] = total;",
+            "  }",
+            "}",
+            "",
+        ]
+        return lines
+    norm_axis = int(axis) % len(input_type.shape)
+    axis_dim = input_type.shape[norm_axis]
+    inner = math.prod(input_type.shape[norm_axis + 1 :])
+    lines = [
+        f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+        f"    const {cuda_type}* input_0, {cuda_type}* out, int num_slices) {{",
+    ]
+    if node.output_type.size == 0:
+        lines.extend(["  return;", "}", ""])
+        return lines
+    if axis_dim == 0:
+        lines.extend(
+            [
+                "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < num_slices; "
+                "i += gridDim.x * blockDim.x) {",
+                f"    out[i] = static_cast<{cuda_type}>(0);",
+                "  }",
+                "}",
+                "",
+            ]
+        )
+        return lines
+    lines.extend(
+        [
+            "  for (int slice = blockIdx.x; slice < num_slices; slice += gridDim.x) {",
+            f"    const int outer_idx = slice / {inner};",
+            f"    const int inner_idx = slice % {inner};",
+            f"    const int base = outer_idx * {axis_dim * inner} + inner_idx;",
+            f"    {cuda_type} local_sum = static_cast<{cuda_type}>(0);",
+            f"    for (int k = threadIdx.x; k < {axis_dim}; k += blockDim.x) {{",
+            f"      local_sum += input_0[base + k * {inner}];",
+            "    }",
+            f"    const {cuda_type} total = _block_reduce_sum(local_sum);",
+            "    if (threadIdx.x == 0) {",
+            "      out[slice] = total;",
+            "    }",
+            "  }",
+            "}",
+            "",
+        ]
+    )
+    return lines
+
+
+CUSTOM_KERNEL_OPS = frozenset({Op.FUSED, Op.SOFTMAX, Op.LAYERNORM, Op.SUM})
+
+
 def generate_cuda_source(graph: Graph) -> str:
-    """Generate one grid-stride CUDA kernel per fused graph node."""
+    """Generate CUDA C++ kernels for fused elementwise regions and reductions."""
 
     lines = [
         "// Generated by DeepCore. Do not edit.",
         "// Each fused region executes with one logical element per output coordinate.",
         "",
     ]
-    fused_nodes = [node for node in graph.nodes if node.op is Op.FUSED]
-    if not fused_nodes:
+    kernel_nodes = [node for node in graph.nodes if node.op in CUSTOM_KERNEL_OPS]
+    if not kernel_nodes:
         lines.append("// No fused kernels were required for this graph.")
         return "\n".join(lines) + "\n"
-    for node in fused_nodes:
-        lines.extend(_emit_kernel(graph, node))
+    if any(node.op in {Op.SOFTMAX, Op.LAYERNORM, Op.SUM} for node in kernel_nodes):
+        lines.extend(_emit_reduction_helpers())
+    for node in kernel_nodes:
+        if node.op is Op.FUSED:
+            lines.extend(_emit_fused_kernel(graph, node))
+        elif node.op is Op.SOFTMAX:
+            lines.extend(_emit_softmax_kernel(graph, node))
+        elif node.op is Op.LAYERNORM:
+            lines.extend(_emit_layernorm_kernel(graph, node))
+        elif node.op is Op.SUM:
+            lines.extend(_emit_sum_kernel(graph, node))
     return "\n".join(lines)
