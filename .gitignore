@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ty_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Coverage and test output
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+junit.xml
+
+# Generated benchmark artifacts
+benchmarks/results/*.json
+!benchmarks/results/.gitkeep
+
+# Generated CUDA output
+*.generated.cu
+
+# Local configuration and OS noise
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

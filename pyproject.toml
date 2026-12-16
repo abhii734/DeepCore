@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deepcore-compiler"
+version = "0.1.0"
+description = "A correctness-first neural network graph compiler with NumPy and CUDA/NVRTC backends"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Abhimanyu Sengupta" }]
+keywords = ["cuda", "deep-learning", "compiler", "gpu", "nvrtc", "numpy"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=2.0"]
+
+[project.optional-dependencies]
+gpu = ["cupy-cuda12x>=13.0"]
+
+[project.scripts]
+deepcore = "deepcore.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "ruff>=0.9",
+  "ty>=0.0.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/deepcore"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers --cov=deepcore --cov-report=term-missing --cov-fail-under=90"
+testpaths = ["tests"]
+markers = ["cuda: requires a working CuPy CUDA runtime"]
+
+[tool.coverage.run]
+branch = true
+source = ["deepcore"]
+# The CUDA runtime is covered by hardware-marked tests, not CPU-only CI.
+omit = ["src/deepcore/backends/cuda.py"]
+
+[tool.coverage.report]
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "raise NotImplementedError",
+]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "C4", "SIM", "UP", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.ty.src]
+root = "."
+
+[tool.ty.rules]
+possibly-unresolved-reference = "error"
+unresolved-attribute = "error"
