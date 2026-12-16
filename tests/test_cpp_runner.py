@@ -103,6 +103,32 @@ def test_cpp_runner_build_and_run_with_mocked_subprocess(monkeypatch, tmp_path):
         np.testing.assert_allclose(res.outputs[name], arr)
 
 
+def test_find_cxx_compiler_rejects_32bit_and_broken_compilers(monkeypatch, tmp_path):
+    import subprocess
+
+    import deepcore.cpp_runner as cpp_module
+
+    monkeypatch.setattr(
+        cpp_module.shutil, "which", lambda name: "old_g++.exe" if name == "g++" else None
+    )
+    monkeypatch.setattr(cpp_module.Path, "home", classmethod(lambda _cls: tmp_path))
+
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError(623, "Illegal System DLL Relocation")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    assert cpp_module._supports_cpp20_x64("old_g++.exe") is False
+    assert cpp_module.find_cxx_compiler() is None
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, "mingw32\n", ""),
+    )
+    assert cpp_module._supports_cpp20_x64("old_g++.exe") is False
+    assert cpp_module.find_cxx_compiler() is None
+
+
 @pytest.mark.cuda
 def test_cpp_runner_executes_mlp_on_gpu_and_matches_numpy(tmp_path):
     cp = pytest.importorskip("cupy")

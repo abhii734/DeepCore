@@ -157,20 +157,50 @@ def export_execution_plan(
     return plan_path
 
 
-def find_cxx_compiler() -> str | None:
-    """Locate a C++20-capable compiler on PATH or standard WinLibs/LLVM locations."""
+def _supports_cpp20_x64(compiler: str) -> bool:
+    """Verify a compiler executes cleanly, targets 64-bit, and accepts C++20."""
 
+    name = Path(compiler).name.lower()
+    if "cl" in name and "clang" not in name:
+        try:
+            proc = subprocess.run([compiler], capture_output=True, text=True, check=False)
+            return proc.returncode == 0
+        except OSError:
+            return False
+    try:
+        machine = subprocess.run(
+            [compiler, "-dumpmachine"], capture_output=True, text=True, check=False
+        )
+        if machine.returncode != 0 or "64" not in machine.stdout:
+            return False
+        probe = subprocess.run(
+            [compiler, "-std=c++20", "-x", "c++", "-E", "-"],
+            input="int main() { return 0; }\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return probe.returncode == 0
+    except OSError:
+        return False
+
+
+def find_cxx_compiler() -> str | None:
+    """Locate a 64-bit C++20-capable compiler on PATH or standard WinLibs/LLVM locations."""
+
+    candidates: list[str] = []
     for candidate in ("g++", "clang++", "cl"):
         found = shutil.which(candidate)
         if found is not None:
-            return found
+            candidates.append(found)
     if sys.platform == "win32":
         winget_pkgs = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
         if winget_pkgs.exists():
             for exe_name in ("g++.exe", "clang++.exe"):
-                matches = sorted(winget_pkgs.glob(f"*/**/bin/{exe_name}"))
-                if matches:
-                    return str(matches[0])
+                candidates.extend(str(p) for p in sorted(winget_pkgs.glob(f"*/**/bin/{exe_name}")))
+    for path in dict.fromkeys(candidates):
+        if _supports_cpp20_x64(path):
+            return path
     return None
 
 
