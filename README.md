@@ -122,6 +122,13 @@ uv run ty check
 uv run pytest
 ```
 
+Or run the complete local gate, including the demo:
+
+```bash
+uv run python scripts/check.py
+# Add --cuda on a configured NVIDIA GPU machine.
+```
+
 The suite covers invalid graphs, broadcasting boundaries, scalar and empty tensors, multiple outputs, fusion visibility, constant-fold budgets, allocation overlap, JSON round trips, deterministic CUDA generation, CLI contracts, and benchmark synchronization. CUDA tests are hardware-marked and skip cleanly when CuPy or a device is unavailable.
 
 See [Testing](docs/TESTING.md) for the TDD contract and coverage policy.

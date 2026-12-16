@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from numbers import Integral
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Any
 
@@ -177,13 +177,15 @@ def _validate_fused_node(node: Node, known_types: dict[str, TensorType]) -> None
     operations = node.attrs.get("operations")
     if not isinstance(operations, tuple) or len(operations) < 2:
         raise GraphValidationError("A fused node must contain at least two primitive operations")
+    if len(set(node.inputs)) != len(node.inputs):
+        raise GraphValidationError("Fused node external inputs must be deduplicated")
     local_types = dict(known_types)
     nested_ids: set[str] = set()
     external_inputs: list[str] = []
     for nested in operations:
         if not isinstance(nested, Node) or nested.op not in ELEMENTWISE_OPS:
             raise GraphValidationError("Fused regions may contain only primitive elementwise ops")
-        if nested.id in nested_ids:
+        if nested.id in nested_ids or nested.id in known_types:
             raise GraphValidationError(f"Duplicate nested node id {nested.id!r}")
         nested_ids.add(nested.id)
         for input_id in nested.inputs:
@@ -225,6 +227,8 @@ class Graph:
     def _validate(self) -> None:
         if not self._outputs:
             raise GraphValidationError("A graph must expose at least one output")
+        if len(set(self._outputs)) != len(self._outputs):
+            raise GraphValidationError("Graph output names must be unique")
         known_types: dict[str, TensorType] = {}
         for node in self._nodes:
             if node.id in self._by_id:
@@ -244,6 +248,10 @@ class Graph:
                     if not isinstance(data, (tuple, list)) or len(data) != node.output_type.size:
                         raise GraphValidationError(
                             f"Constant {node.id!r} data does not match its shape"
+                        )
+                    if any(isinstance(item, bool) or not isinstance(item, Real) for item in data):
+                        raise GraphValidationError(
+                            f"Constant {node.id!r} data must contain only real numbers"
                         )
             elif node.op is Op.FUSED:
                 _validate_fused_node(node, known_types)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
@@ -18,7 +20,7 @@ def test_tensor_type_normalizes_shape_and_computes_size():
 @pytest.mark.parametrize("shape", [(-1,), (1.5,), (True,)])
 def test_tensor_type_rejects_invalid_dimensions(shape):
     with pytest.raises((TypeError, ValueError)):
-        TensorType(shape)
+        TensorType(cast(Any, shape))
 
 
 @pytest.mark.parametrize(
@@ -113,7 +115,7 @@ def test_graph_is_immutable_to_caller_mutation():
     nodes.clear()
     assert len(graph.nodes) == 2
     with pytest.raises(AttributeError):
-        graph.outputs = ()
+        setattr(graph, "outputs", ())
 
 
 def test_scalar_constant_round_trip():
