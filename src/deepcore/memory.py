@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
-import math
 from typing import Any
 
 from .ir import DType, Graph, Op
@@ -68,7 +68,7 @@ def plan_memory(graph: Graph) -> MemoryPlan:
     node_count = len(graph.nodes)
 
     for index, node in enumerate(graph.nodes):
-        for expired in releases.pop(index, ()):
+        for expired in releases.pop(index, []):
             free[(expired.shape, expired.dtype)].append(expired.buffer_id)
         if node.op in {Op.INPUT, Op.CONSTANT}:
             continue

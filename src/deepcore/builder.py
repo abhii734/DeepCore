@@ -70,7 +70,11 @@ class GraphBuilder:
     ) -> str:
         raw = np.asarray(value)
         if dtype is None:
-            dtype = DType(raw.dtype.name) if raw.dtype.name in DType._value2member_map_ else DType.FLOAT32
+            dtype = (
+                DType(raw.dtype.name)
+                if raw.dtype.name in DType._value2member_map_
+                else DType.FLOAT32
+            )
         array = np.asarray(value, dtype=np.dtype(dtype.value))
         node_id = self._name(Op.CONSTANT, name)
         node = Node(

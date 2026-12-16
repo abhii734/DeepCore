@@ -56,14 +56,15 @@ def test_fusion_preserves_shared_intermediate():
     builder = GraphBuilder()
     x = builder.input("x", (3,))
     shared = builder.relu(x, name="shared")
-    left = builder.tanh(shared)
-    right = builder.exp(shared)
+    left = builder.neg(builder.tanh(shared))
+    right = builder.neg(builder.exp(shared))
     graph = fuse_elementwise(builder.build(left, right))
     assert "shared" in {node.id for node in graph.nodes}
+    fused_nodes = [node for node in graph.nodes if node.op is Op.FUSED]
+    assert len(fused_nodes) == 2
     assert all(
         "shared" not in {nested.id for nested in node.attrs["operations"]}
-        for node in graph.nodes
-        if node.op is Op.FUSED
+        for node in fused_nodes
     )
 
 

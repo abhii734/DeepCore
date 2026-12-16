@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
-
 import numpy as np
 import pytest
 
@@ -10,17 +8,12 @@ from deepcore.evaluate import evaluate_graph
 
 pytestmark = pytest.mark.cuda
 
-cupy_spec = importlib.util.find_spec("cupy")
-if cupy_spec is not None:
-    cp = pytest.importorskip("cupy")
-    try:
-        if cp.cuda.runtime.getDeviceCount() == 0:
-            pytest.skip("No CUDA device", allow_module_level=True)
-    except cp.cuda.runtime.CUDARuntimeError as error:
-        pytest.skip(f"CUDA runtime unavailable: {error}", allow_module_level=True)
-else:
-    cp = None
-    pytest.skip("CuPy is not installed", allow_module_level=True)
+cp = pytest.importorskip("cupy")
+try:
+    if cp.cuda.runtime.getDeviceCount() == 0:
+        pytest.skip("No CUDA device", allow_module_level=True)
+except cp.cuda.runtime.CUDARuntimeError as error:
+    pytest.skip(f"CUDA runtime unavailable: {error}", allow_module_level=True)
 
 
 def as_host(outputs):

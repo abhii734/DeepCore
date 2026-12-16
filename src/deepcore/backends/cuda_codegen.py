@@ -56,8 +56,9 @@ def _emit_external_input(
     ]
     for output_axis in range(len(output_shape) - 1, -1, -1):
         coordinate = f"coordinate_{input_index}_{output_axis}"
-        lines.append(f"int {coordinate} = remaining_{input_index} % {output_shape[output_axis]};")
-        lines.append(f"remaining_{input_index} /= {output_shape[output_axis]};")
+        output_dim = max(output_shape[output_axis], 1)  # Empty kernels are never launched.
+        lines.append(f"int {coordinate} = remaining_{input_index} % {output_dim};")
+        lines.append(f"remaining_{input_index} /= {output_dim};")
         input_axis = output_axis - padding
         if input_axis >= 0 and input_type.shape[input_axis] != 1:
             lines.append(

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-import math
 from numbers import Integral
-import re
 from types import MappingProxyType
 from typing import Any
 

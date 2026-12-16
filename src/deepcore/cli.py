@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import platform
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -54,29 +54,51 @@ def _demo(args: argparse.Namespace) -> int:
     )
     print(f"backend={args.backend}")
     print(f"baseline_nodes={len(baseline.graph)} optimized_nodes={len(optimized.graph)}")
-    print(f"baseline_activation_bytes={baseline.memory_plan.naive_bytes}")
+    print(f"baseline_modeled_activation_bytes={baseline.memory_plan.naive_bytes}")
     print(
-        f"optimized_activation_bytes={optimized.memory_plan.naive_bytes} "
-        f"planned_bytes={optimized.memory_plan.planned_bytes}"
+        f"optimized_modeled_activation_bytes={optimized.memory_plan.naive_bytes} "
+        f"planned_graph_buffer_bytes={optimized.memory_plan.planned_bytes}"
     )
     print(f"max_abs_error={max_error:.9g}")
     print(f"correct={'yes' if correct else 'no'}")
     return 0 if correct else 1
 
 
-def _metadata(backend_name: str, width: int, batch: int, baseline: Backend, optimized: Backend) -> dict[str, Any]:
-    return {
+def _metadata(
+    backend_name: str,
+    width: int,
+    batch: int,
+    baseline: Backend,
+    optimized: Backend,
+) -> dict[str, Any]:
+    metadata = {
         "backend": backend_name,
         "width": width,
         "batch": batch,
         "dtype": "float32",
         "python": platform.python_version(),
         "platform": platform.platform(),
+        "numpy": np.__version__,
         "baseline_nodes": len(baseline.graph),
         "optimized_nodes": len(optimized.graph),
         "baseline_memory": baseline.memory_plan.to_dict(),
         "optimized_memory": optimized.memory_plan.to_dict(),
     }
+    if backend_name == "cuda":
+        cp = getattr(optimized, "cp")
+        properties = cp.cuda.runtime.getDeviceProperties(0)
+        device_name = properties["name"]
+        if isinstance(device_name, bytes):
+            device_name = device_name.decode("utf-8")
+        metadata.update(
+            {
+                "device": device_name,
+                "cupy": cp.__version__,
+                "cuda_driver": cp.cuda.runtime.driverGetVersion(),
+                "cuda_runtime": cp.cuda.runtime.runtimeGetVersion(),
+            }
+        )
+    return metadata
 
 
 def _benchmark(args: argparse.Namespace) -> int:
