@@ -8,7 +8,9 @@ from .builder import GraphBuilder
 from .ir import Graph
 
 
-def build_mlp(width: int = 64, batch: int = 32, seed: int = 7) -> tuple[Graph, dict[str, np.ndarray]]:
+def build_mlp(
+    width: int = 64, batch: int = 32, seed: int = 7
+) -> tuple[Graph, dict[str, np.ndarray]]:
     """Build matmul -> add -> ReLU -> scale -> tanh with static float32 shapes."""
 
     if width <= 0 or batch <= 0:

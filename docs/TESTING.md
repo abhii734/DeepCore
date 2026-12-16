@@ -59,7 +59,7 @@ CPU CI enforces at least 90% branch coverage for measured modules. `backends/cud
 
 ```bash
 uv sync --extra gpu
-uv run pytest -m cuda -n 0
+uv run pytest -m cuda --no-cov
 ```
 
 A skip caused by missing CUDA is an environment result, not proof of GPU correctness. GPU verification reports should include device, driver, CuPy, and CUDA runtime details.

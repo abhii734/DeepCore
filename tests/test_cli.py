@@ -14,21 +14,24 @@ def test_demo_command_reports_correctness(capsys):
 
 def test_benchmark_command_writes_real_measurements(tmp_path):
     destination = tmp_path / "result.json"
-    assert main(
-        [
-            "benchmark",
-            "--width",
-            "4",
-            "--batch",
-            "2",
-            "--warmup",
-            "1",
-            "--repeat",
-            "2",
-            "--output",
-            str(destination),
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "benchmark",
+                "--width",
+                "4",
+                "--batch",
+                "2",
+                "--warmup",
+                "1",
+                "--repeat",
+                "2",
+                "--output",
+                str(destination),
+            ]
+        )
+        == 0
+    )
     payload = json.loads(destination.read_text(encoding="utf-8"))
     assert len(payload["baseline"]["samples_ms"]) == 2
     assert payload["metadata"]["backend"] == "numpy"

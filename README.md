@@ -78,7 +78,7 @@ Install the CuPy distribution matching your NVIDIA driver/CUDA runtime. The incl
 ```bash
 uv sync --extra gpu
 uv run deepcore demo --backend cuda
-uv run pytest -m cuda -n 0
+uv run pytest -m cuda --no-cov
 ```
 
 Export and inspect the actual generated C++:

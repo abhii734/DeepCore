@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 from collections import defaultdict
 
 import numpy as np
@@ -40,7 +41,7 @@ def test_no_two_live_values_share_a_buffer(elementwise_graph):
         by_buffer[allocation.buffer_id].append(allocation)
     for allocations in by_buffer.values():
         allocations.sort(key=lambda item: item.birth)
-        for previous, current in zip(allocations, allocations[1:], strict=False):
+        for previous, current in itertools.pairwise(allocations):
             assert previous.death < current.birth
 
 

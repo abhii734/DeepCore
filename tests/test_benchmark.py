@@ -18,7 +18,9 @@ def test_measure_runs_warmup_and_requested_samples():
 
 def test_measure_invokes_synchronization_hook():
     events = []
-    measure(lambda: events.append("run"), warmup=1, repeats=2, synchronize=lambda: events.append("sync"))
+    measure(
+        lambda: events.append("run"), warmup=1, repeats=2, synchronize=lambda: events.append("sync")
+    )
     assert events == ["run", "sync", "run", "sync", "run", "sync"]
 
 

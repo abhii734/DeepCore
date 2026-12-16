@@ -70,9 +70,7 @@ def fuse_elementwise(graph: Graph) -> Graph:
         for input_id in node.inputs:
             consumers[input_id] += 1
     outputs = set(graph.outputs)
-    parents = {
-        node.id: node.id for node in graph.nodes if node.op in ELEMENTWISE_OPS
-    }
+    parents = {node.id: node.id for node in graph.nodes if node.op in ELEMENTWISE_OPS}
 
     def find(node_id: str) -> str:
         while parents[node_id] != node_id:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import shutil
 import subprocess
-import sys
 
 
 def run(command: list[str]) -> None:
@@ -30,7 +29,7 @@ def main() -> None:
     run([uv, "run", "pytest"])
     run([uv, "run", "deepcore", "demo"])
     if args.cuda:
-        run([uv, "run", "pytest", "-m", "cuda", "-n", "0"])
+        run([uv, "run", "pytest", "-m", "cuda", "--no-cov"])
         run([uv, "run", "deepcore", "demo", "--backend", "cuda"])
     print("\nAll requested checks passed.", flush=True)
 

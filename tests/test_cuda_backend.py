@@ -29,7 +29,7 @@ def test_cuda_fused_matches_numpy(elementwise_graph, sample_inputs):
 
 
 def test_cuda_broadcast_fusion_matches_numpy(broadcast_graph):
-    inputs = {"x": np.arange(18, dtype=np.float32).reshape(2, 1, 3)}
+    inputs = {"x": np.arange(6, dtype=np.float32).reshape(2, 1, 3)}
     expected = evaluate_graph(broadcast_graph, inputs)
     actual = as_host(compile_graph(broadcast_graph, backend="cuda", optimize=True).run(inputs))
     for name in expected:

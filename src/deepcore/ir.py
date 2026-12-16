@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Any
@@ -16,7 +16,7 @@ class GraphValidationError(ValueError):
     """Raised when a graph violates an IR invariant."""
 
 
-class DType(str, Enum):
+class DType(StrEnum):
     FLOAT16 = "float16"
     FLOAT32 = "float32"
     FLOAT64 = "float64"
@@ -52,7 +52,7 @@ class TensorType:
         return self.size * self.dtype.itemsize
 
 
-class Op(str, Enum):
+class Op(StrEnum):
     INPUT = "input"
     CONSTANT = "constant"
     ADD = "add"
@@ -100,17 +100,13 @@ def broadcast_shape(left: tuple[int, ...], right: tuple[int, ...]) -> tuple[int,
         elif right_dim == 1:
             result.append(left_dim)
         else:
-            raise GraphValidationError(
-                f"Shapes {left} and {right} cannot broadcast together"
-            )
+            raise GraphValidationError(f"Shapes {left} and {right} cannot broadcast together")
     return tuple(reversed(result))
 
 
 def _require_arity(op: Op, input_types: tuple[TensorType, ...], arity: int) -> None:
     if len(input_types) != arity:
-        raise GraphValidationError(
-            f"{op.value} expects {arity} inputs, got {len(input_types)}"
-        )
+        raise GraphValidationError(f"{op.value} expects {arity} inputs, got {len(input_types)}")
 
 
 def _require_same_dtype(op: Op, input_types: tuple[TensorType, ...]) -> DType:
@@ -210,7 +206,9 @@ def _validate_fused_node(node: Node, known_types: dict[str, TensorType]) -> None
             f"Fused node {node.id!r} inputs do not match its nested operations"
         )
     if operations[-1].id != node.id or operations[-1].output_type != node.output_type:
-        raise GraphValidationError("A fused node's identity and type must match its final operation")
+        raise GraphValidationError(
+            "A fused node's identity and type must match its final operation"
+        )
 
 
 class Graph:
@@ -339,9 +337,7 @@ def _node_from_dict(payload: Mapping[str, Any]) -> Node:
     if "data" in attrs:
         attrs["data"] = tuple(attrs["data"])
     if "operations" in attrs:
-        attrs["operations"] = tuple(
-            _node_from_dict(operation) for operation in attrs["operations"]
-        )
+        attrs["operations"] = tuple(_node_from_dict(operation) for operation in attrs["operations"])
     output_type = payload["output_type"]
     return Node(
         id=payload["id"],

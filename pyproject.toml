@@ -73,8 +73,8 @@ ignore = ["E501"]
 "tests/*" = ["B011"]
 
 [tool.ty.src]
-root = "."
+include = ["src", "tests", "scripts"]
 
 [tool.ty.rules]
 possibly-unresolved-reference = "error"
-unresolved-attribute = "error"
+missing-attribute = "error"

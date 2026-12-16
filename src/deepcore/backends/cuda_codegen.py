@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .ir import DType, Graph, GraphValidationError, Node, Op, TensorType
+from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
 
 
 def cuda_kernel_name(node_id: str) -> str:
@@ -61,9 +61,7 @@ def _emit_external_input(
         lines.append(f"remaining_{input_index} /= {output_dim};")
         input_axis = output_axis - padding
         if input_axis >= 0 and input_type.shape[input_axis] != 1:
-            lines.append(
-                f"offset_{input_index} += {coordinate} * {strides[input_axis]};"
-            )
+            lines.append(f"offset_{input_index} += {coordinate} * {strides[input_axis]};")
     cuda_type = _cuda_type(input_type.dtype)
     lines.append(f"const {cuda_type} v_{input_id} = input_{input_index}[offset_{input_index}];")
     return lines

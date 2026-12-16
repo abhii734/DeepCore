@@ -94,7 +94,5 @@ def plan_memory(graph: Graph) -> MemoryPlan:
             releases[death + 1].append(allocation)
 
     naive_bytes = sum(allocation.nbytes for allocation in assignments.values())
-    planned_bytes = sum(
-        math.prod(shape) * dtype.itemsize for shape, dtype in buffers.values()
-    )
+    planned_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in buffers.values())
     return MemoryPlan(assignments, naive_bytes, planned_bytes)

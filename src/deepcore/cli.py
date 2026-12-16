@@ -6,7 +6,7 @@ import argparse
 import json
 import platform
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -44,13 +44,10 @@ def _demo(args: argparse.Namespace) -> int:
     optimized = compile_graph(graph, args.backend, optimize=True)
     expected = _host_arrays(baseline.run(inputs))
     actual = _host_arrays(optimized.run(inputs))
-    errors = {
-        name: float(np.max(np.abs(actual[name] - expected[name]))) for name in expected
-    }
+    errors = {name: float(np.max(np.abs(actual[name] - expected[name]))) for name in expected}
     max_error = max(errors.values())
     correct = all(
-        np.allclose(actual[name], expected[name], rtol=2e-5, atol=2e-6)
-        for name in expected
+        np.allclose(actual[name], expected[name], rtol=2e-5, atol=2e-6) for name in expected
     )
     print(f"backend={args.backend}")
     print(f"baseline_nodes={len(baseline.graph)} optimized_nodes={len(optimized.graph)}")
@@ -85,7 +82,7 @@ def _metadata(
         "optimized_memory": optimized.memory_plan.to_dict(),
     }
     if backend_name == "cuda":
-        cp = getattr(optimized, "cp")
+        cp = cast(Any, optimized).cp
         properties = cp.cuda.runtime.getDeviceProperties(0)
         device_name = properties["name"]
         if isinstance(device_name, bytes):
@@ -114,9 +111,7 @@ def _benchmark(args: argparse.Namespace) -> int:
         synchronize=synchronize,
     )
     payload = result.to_dict()
-    payload["metadata"] = _metadata(
-        args.backend, args.width, args.batch, baseline, optimized
-    )
+    payload["metadata"] = _metadata(args.backend, args.width, args.batch, baseline, optimized)
     content = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     _write_text(args.output, content)
     if args.output:

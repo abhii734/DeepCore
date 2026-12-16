@@ -11,7 +11,7 @@ Build a small, correct neural-network inference compiler with measurable GPU exe
 3. Run `uv run ruff check`.
 4. Run `uv run ty check`.
 5. Run `uv run pytest`.
-6. For CUDA changes on capable hardware, run `uv run pytest -m cuda -n 0` and a synchronized benchmark.
+6. For CUDA changes on capable hardware, run `uv run pytest -m cuda --no-cov` and a synchronized benchmark.
 
 Do not add `# type: ignore`, `# ty: ignore`, or coverage suppressions to hide defects. CUDA-runtime coverage is intentionally measured separately from CPU-only CI.
 

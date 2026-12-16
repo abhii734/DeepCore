@@ -83,10 +83,13 @@ class CudaBackend:
             if size == 0:
                 return out
             if size > np.iinfo(np.int32).max:
-                raise OverflowError("Generated CUDA kernels currently require fewer than 2^31 elements")
+                raise OverflowError(
+                    "Generated CUDA kernels currently require fewer than 2^31 elements"
+                )
             block_size = 256
             grid_size = min((size + block_size - 1) // block_size, 65_535)
-            arguments = tuple(values[input_id] for input_id in node.inputs) + (
+            arguments = (
+                *(values[input_id] for input_id in node.inputs),
                 out,
                 np.int32(size),
             )

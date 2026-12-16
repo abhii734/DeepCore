@@ -63,8 +63,7 @@ def test_fusion_preserves_shared_intermediate():
     fused_nodes = [node for node in graph.nodes if node.op is Op.FUSED]
     assert len(fused_nodes) == 2
     assert all(
-        "shared" not in {nested.id for nested in node.attrs["operations"]}
-        for node in fused_nodes
+        "shared" not in {nested.id for nested in node.attrs["operations"]} for node in fused_nodes
     )
 
 
@@ -82,7 +81,7 @@ def test_fusion_does_not_hide_graph_output():
 def test_fusion_can_cross_broadcasting_boundary(broadcast_graph):
     optimized = optimize_graph(broadcast_graph)
     assert any(node.op is Op.FUSED for node in optimized.nodes)
-    inputs = {"x": np.arange(18, dtype=np.float32).reshape(2, 1, 3)}
+    inputs = {"x": np.arange(6, dtype=np.float32).reshape(2, 1, 3)}
     np.testing.assert_allclose(
         evaluate_graph(optimized, inputs)[next(iter(optimized.outputs))],
         evaluate_graph(broadcast_graph, inputs)[next(iter(broadcast_graph.outputs))],
@@ -121,6 +120,4 @@ def test_random_elementwise_graphs_match_reference():
         }
         expected = evaluate_graph(graph, inputs)
         actual = compile_graph(graph, optimize=True).run(inputs)
-        np.testing.assert_allclose(
-            actual[value], expected[value], rtol=2e-6, atol=2e-6
-        )
+        np.testing.assert_allclose(actual[value], expected[value], rtol=2e-6, atol=2e-6)

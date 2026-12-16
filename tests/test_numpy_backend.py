@@ -31,7 +31,7 @@ def test_compiled_numpy_matches_reference(elementwise_graph, sample_inputs):
 
 
 def test_broadcasting_and_scalar_constants(broadcast_graph):
-    inputs = {"x": np.arange(18, dtype=np.float32).reshape(2, 1, 3)}
+    inputs = {"x": np.arange(6, dtype=np.float32).reshape(2, 1, 3)}
     expected = (inputs["x"] + np.array([1, 2, 3], dtype=np.float32)) * 2
     actual = compile_graph(broadcast_graph, optimize=True).run(inputs)
     np.testing.assert_allclose(actual[next(iter(actual))], expected)
@@ -63,9 +63,7 @@ def test_multiple_outputs_remain_independent():
     first = builder.relu(x)
     second = builder.mul(first, builder.constant(np.array(2, dtype=np.float32)))
     graph = builder.build(first, second)
-    result = compile_graph(graph, optimize=True).run(
-        {"x": np.array([-1, 2, 3], dtype=np.float32)}
-    )
+    result = compile_graph(graph, optimize=True).run({"x": np.array([-1, 2, 3], dtype=np.float32)})
     np.testing.assert_array_equal(result[first], [0, 2, 3])
     np.testing.assert_array_equal(result[second], [0, 4, 6])
 

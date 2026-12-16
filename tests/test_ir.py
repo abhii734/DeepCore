@@ -71,7 +71,7 @@ def test_graph_rejects_out_of_order_definitions():
         output_type=TensorType((1,)),
     )
     later = Node("later", Op.INPUT, (), output_type=TensorType((1,)))
-    with pytest.raises(GraphValidationError, match="before definition|unknown"):
+    with pytest.raises(GraphValidationError, match=r"before definition|unknown"):
         Graph((result, later), ("result",))
 
 
@@ -81,7 +81,7 @@ def test_graph_rejects_incorrect_declared_output_type():
     y = builder.input("y", (2, 3))
     wrong = Node("wrong", Op.ADD, (x, y), output_type=TensorType((3, 2)))
     with pytest.raises(GraphValidationError, match="declared output type"):
-        Graph((builder.node(x), builder.node(y), wrong), (wrong,))
+        Graph((builder.node(x), builder.node(y), wrong), ("wrong",))
 
 
 def test_builder_rejects_mixed_dtypes_for_binary_operations():
@@ -115,7 +115,7 @@ def test_graph_is_immutable_to_caller_mutation():
     nodes.clear()
     assert len(graph.nodes) == 2
     with pytest.raises(AttributeError):
-        setattr(graph, "outputs", ())
+        object.__setattr__(graph, "outputs", ())
 
 
 def test_scalar_constant_round_trip():

@@ -122,15 +122,17 @@ def test_memory_pools_do_not_mix_dtypes():
     builder = GraphBuilder()
     x32 = builder.input("x32", (3,), dtype=DType.FLOAT32)
     x64 = builder.input("x64", (3,), dtype=DType.FLOAT64)
-    first32 = builder.relu(x32)
-    last32 = builder.tanh(first32)
     first64 = builder.relu(x64)
-    last64 = builder.tanh(first64)
+    middle64 = builder.exp(first64)
+    first32 = builder.relu(x32)
+    middle32 = builder.exp(first32)
+    last32 = builder.tanh(middle32)
+    last64 = builder.tanh(middle64)
     plan = plan_memory(builder.build(last32, last64))
     assert plan.assignments[first32].buffer_id == plan.assignments[last32].buffer_id
     assert plan.assignments[first64].buffer_id == plan.assignments[last64].buffer_id
     assert plan.assignments[last32].buffer_id != plan.assignments[last64].buffer_id
-    assert plan.to_dict()["saved_bytes"] >= 0
+    assert plan.to_dict()["saved_bytes"] > 0
 
 
 def test_constant_fold_rejects_negative_budget(elementwise_graph):
