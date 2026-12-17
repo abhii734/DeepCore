@@ -20,6 +20,7 @@ from .backends.cuda_codegen import (
     GEMM_TILE_SIZE,
     cuda_kernel_name,
     generate_cuda_source,
+    resolve_matmul_mode,
 )
 from .evaluate import constant_array, normalize_numpy_inputs
 from .ir import Graph, Op
@@ -63,7 +64,8 @@ def _op_launch_spec(
         m, k = graph.node(node.inputs[0]).output_type.shape
         n = graph.node(node.inputs[1]).output_type.shape[1]
         tile = GEMM_TILE_SIZE
-        if matmul_mode == "tiled_reg":
+        resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
+        if resolved_mode == "tiled_reg":
             grid_x = (n + GEMM_REG_BN - 1) // GEMM_REG_BN if m > 0 and n > 0 else 0
             grid_y = (m + GEMM_REG_BM - 1) // GEMM_REG_BM if m > 0 and n > 0 else 0
         else:
@@ -128,8 +130,8 @@ def export_execution_plan(
 ) -> Path:
     """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
 
-    if matmul_mode not in {"naive", "tiled", "tiled_reg"}:
-        raise ValueError("C++ runner requires matmul_mode 'naive', 'tiled', or 'tiled_reg'")
+    if matmul_mode not in {"naive", "tiled", "tiled_reg", "auto"}:
+        raise ValueError("C++ runner requires matmul_mode 'naive', 'tiled', 'tiled_reg', or 'auto'")
     dest = Path(destination)
     dest.mkdir(parents=True, exist_ok=True)
     normalized = normalize_numpy_inputs(graph, inputs)

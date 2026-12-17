@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from deepcore import DType, GraphBuilder
-from deepcore.backends.cuda_codegen import generate_cuda_source
+from deepcore.backends.cuda_codegen import generate_cuda_source, select_matmul_mode
 from deepcore.passes import fuse_elementwise
 
 
@@ -94,3 +94,24 @@ def test_codegen_emits_naive_and_tiled_gemm_kernels(matmul_graph):
     assert "double acc[4][4]" in tiled_reg_src
     with pytest.raises(ValueError, match="Unknown matmul_mode"):
         generate_cuda_source(matmul_graph, matmul_mode="bad")
+
+
+def test_select_matmul_mode_and_auto_codegen():
+    assert select_matmul_mode(512, 0, 512, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(512, 512, 16, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(128, 128, 128, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(255, 127, 65, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(512, 512, 512, DType.FLOAT32) == "tiled_reg"
+    assert select_matmul_mode(128, 512, 256, DType.FLOAT32) == "tiled_reg"
+    assert select_matmul_mode(64, 64, 64, DType.FLOAT64) == "naive"
+    assert select_matmul_mode(255, 127, 65, DType.FLOAT64) == "tiled"
+    assert select_matmul_mode(512, 512, 512, DType.FLOAT64) == "tiled_reg"
+
+    builder = GraphBuilder()
+    a = builder.input("a", (512, 512), dtype=DType.FLOAT32)
+    b = builder.input("b", (512, 512), dtype=DType.FLOAT32)
+    auto_src = generate_cuda_source(
+        builder.build(builder.matmul(a, b, name="c")), matmul_mode="auto"
+    )
+    assert "__align__(16) __shared__ float tile_a[16][68]" in auto_src
+    assert "make_float4" in auto_src

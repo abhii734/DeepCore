@@ -37,6 +37,10 @@ def test_export_execution_plan_emits_manifest_and_kernels(tmp_path):
         encoding="utf-8"
     ) or "float acc[4][4]" in (tmp_path / "kernels.cu").read_text(encoding="utf-8")
 
+    auto_dir = tmp_path / "auto"
+    auto_plan = export_execution_plan(graph, inputs, auto_dir, matmul_mode="auto")
+    assert "OP " in auto_plan.read_text(encoding="utf-8")
+
     with pytest.raises(ValueError, match="matmul_mode"):
         export_execution_plan(graph, inputs, tmp_path, matmul_mode="cublas")
 

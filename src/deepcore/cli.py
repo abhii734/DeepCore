@@ -227,7 +227,34 @@ def _measure_gemm_variant(
     }
 
 
+def _speedup(baseline: dict[str, Any], target: dict[str, Any]) -> float | None:
+    return baseline["median_ms"] / target["median_ms"] if target["median_ms"] > 0 else None
+
+
+def _annotate_gemm_variant(
+    stats: dict[str, Any],
+    output: np.ndarray,
+    ref_cublas: np.ndarray,
+    expected_np: np.ndarray,
+    naive_stats: dict[str, Any] | None = None,
+    tiled_stats: dict[str, Any] | None = None,
+) -> None:
+    stats["max_abs_error_vs_cublas"] = float(np.max(np.abs(output - ref_cublas)))
+    stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(output - expected_np)))
+    if naive_stats is not None:
+        stats["speedup_vs_naive"] = _speedup(naive_stats, stats)
+        stats["kernel_only"]["speedup_vs_naive"] = _speedup(
+            naive_stats["kernel_only"], stats["kernel_only"]
+        )
+    if tiled_stats is not None:
+        stats["speedup_vs_tiled"] = _speedup(tiled_stats, stats)
+        stats["kernel_only"]["speedup_vs_tiled"] = _speedup(
+            tiled_stats["kernel_only"], stats["kernel_only"]
+        )
+
+
 def _gemm_benchmark(args: argparse.Namespace) -> int:
+    from .backends.cuda_codegen import select_matmul_mode
     from .builder import GraphBuilder
     from .evaluate import evaluate_graph
     from .ir import DType
@@ -253,6 +280,7 @@ def _gemm_benchmark(args: argparse.Namespace) -> int:
         naive = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="naive"))
         tiled = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="tiled"))
         tiled_reg = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="tiled_reg"))
+        auto = cast(Any, compile_graph(graph, "cuda", optimize=False, matmul_mode="auto"))
         last_cublas, last_tiled = cublas, tiled
 
         device_inputs = cublas.prepare_inputs(inputs)
@@ -260,6 +288,7 @@ def _gemm_benchmark(args: argparse.Namespace) -> int:
         naive_out = naive.run_device(device_inputs)["c"].get()
         tiled_out = tiled.run_device(device_inputs)["c"].get()
         tiled_reg_out = tiled_reg.run_device(device_inputs)["c"].get()
+        auto_out = auto.run_device(device_inputs)["c"].get()
 
         flops = 2.0 * m * k * n
         cublas_stats = _measure_gemm_variant(
@@ -274,58 +303,24 @@ def _gemm_benchmark(args: argparse.Namespace) -> int:
         tiled_reg_stats = _measure_gemm_variant(
             tiled_reg, inputs, device_inputs, warmup=args.warmup, repeats=args.repeat, flops=flops
         )
+        auto_stats = _measure_gemm_variant(
+            auto, inputs, device_inputs, warmup=args.warmup, repeats=args.repeat, flops=flops
+        )
+        selected_mode = select_matmul_mode(m, k, n, dtype)
+        auto_stats["selected_mode"] = selected_mode
 
-        naive_stats["max_abs_error_vs_cublas"] = float(np.max(np.abs(naive_out - ref_cublas)))
-        naive_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(naive_out - expected_np)))
-        tiled_stats["max_abs_error_vs_cublas"] = float(np.max(np.abs(tiled_out - ref_cublas)))
-        tiled_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(tiled_out - expected_np)))
-        tiled_stats["speedup_vs_naive"] = (
-            naive_stats["median_ms"] / tiled_stats["median_ms"]
-            if tiled_stats["median_ms"] > 0
-            else None
+        _annotate_gemm_variant(naive_stats, naive_out, ref_cublas, expected_np)
+        _annotate_gemm_variant(tiled_stats, tiled_out, ref_cublas, expected_np, naive_stats)
+        _annotate_gemm_variant(
+            tiled_reg_stats, tiled_reg_out, ref_cublas, expected_np, naive_stats, tiled_stats
         )
-        tiled_stats["kernel_only"]["speedup_vs_naive"] = (
-            naive_stats["kernel_only"]["median_ms"] / tiled_stats["kernel_only"]["median_ms"]
-            if tiled_stats["kernel_only"]["median_ms"] > 0
-            else None
+        _annotate_gemm_variant(
+            auto_stats, auto_out, ref_cublas, expected_np, naive_stats, tiled_stats
         )
-        tiled_reg_stats["max_abs_error_vs_cublas"] = float(
-            np.max(np.abs(tiled_reg_out - ref_cublas))
+        _annotate_gemm_variant(
+            cublas_stats, ref_cublas, ref_cublas, expected_np, tiled_stats=tiled_stats
         )
-        tiled_reg_stats["max_abs_error_vs_numpy"] = float(
-            np.max(np.abs(tiled_reg_out - expected_np))
-        )
-        tiled_reg_stats["speedup_vs_naive"] = (
-            naive_stats["median_ms"] / tiled_reg_stats["median_ms"]
-            if tiled_reg_stats["median_ms"] > 0
-            else None
-        )
-        tiled_reg_stats["kernel_only"]["speedup_vs_naive"] = (
-            naive_stats["kernel_only"]["median_ms"] / tiled_reg_stats["kernel_only"]["median_ms"]
-            if tiled_reg_stats["kernel_only"]["median_ms"] > 0
-            else None
-        )
-        tiled_reg_stats["speedup_vs_tiled"] = (
-            tiled_stats["median_ms"] / tiled_reg_stats["median_ms"]
-            if tiled_reg_stats["median_ms"] > 0
-            else None
-        )
-        tiled_reg_stats["kernel_only"]["speedup_vs_tiled"] = (
-            tiled_stats["kernel_only"]["median_ms"] / tiled_reg_stats["kernel_only"]["median_ms"]
-            if tiled_reg_stats["kernel_only"]["median_ms"] > 0
-            else None
-        )
-        cublas_stats["max_abs_error_vs_numpy"] = float(np.max(np.abs(ref_cublas - expected_np)))
-        cublas_stats["speedup_vs_tiled"] = (
-            tiled_stats["median_ms"] / cublas_stats["median_ms"]
-            if cublas_stats["median_ms"] > 0
-            else None
-        )
-        cublas_stats["kernel_only"]["speedup_vs_tiled"] = (
-            tiled_stats["kernel_only"]["median_ms"] / cublas_stats["kernel_only"]["median_ms"]
-            if cublas_stats["kernel_only"]["median_ms"] > 0
-            else None
-        )
+        cublas_stats.pop("max_abs_error_vs_cublas", None)
 
         entry: dict[str, Any] = {
             "m": m,
@@ -336,6 +331,7 @@ def _gemm_benchmark(args: argparse.Namespace) -> int:
             "naive": naive_stats,
             "tiled": tiled_stats,
             "tiled_reg": tiled_reg_stats,
+            "auto": auto_stats,
             "cublas": cublas_stats,
         }
         if m == k == n:
@@ -346,10 +342,12 @@ def _gemm_benchmark(args: argparse.Namespace) -> int:
             f"kernel_ms=(naive={naive_stats['kernel_only']['median_ms']:.4f}, "
             f"tiled={tiled_stats['kernel_only']['median_ms']:.4f}, "
             f"tiled_reg={tiled_reg_stats['kernel_only']['median_ms']:.4f}, "
+            f"auto[{selected_mode}]={auto_stats['kernel_only']['median_ms']:.4f}, "
             f"cublas={cublas_stats['kernel_only']['median_ms']:.4f}) "
             f"run_device_ms=(naive={naive_stats['median_ms']:.4f}, "
             f"tiled={tiled_stats['median_ms']:.4f}, "
             f"tiled_reg={tiled_reg_stats['median_ms']:.4f}, "
+            f"auto={auto_stats['median_ms']:.4f}, "
             f"cublas={cublas_stats['median_ms']:.4f})"
         )
 
@@ -416,7 +414,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     gemm_bench = subparsers.add_parser(
         "gemm-benchmark",
-        help="compare naive, tiled, register-blocked tiled, and cuBLAS GEMM",
+        help="compare naive, tiled, tiled_reg, adaptive auto, and cuBLAS GEMM",
     )
     gemm_bench.add_argument("--sizes", default="128,256,512", help="comma-separated square sizes")
     gemm_bench.add_argument(
@@ -432,7 +430,9 @@ def create_parser() -> argparse.ArgumentParser:
     source = subparsers.add_parser("cuda-source", help="generate fused CUDA C++ source")
     _add_model_arguments(source)
     source.add_argument(
-        "--matmul-mode", choices=("cublas", "naive", "tiled", "tiled_reg"), default="cublas"
+        "--matmul-mode",
+        choices=("cublas", "naive", "tiled", "tiled_reg", "auto"),
+        default="cublas",
     )
     source.add_argument("--output", help="optional .cu destination; stdout by default")
     source.set_defaults(handler=_cuda_source)
@@ -441,7 +441,9 @@ def create_parser() -> argparse.ArgumentParser:
         "cpp-run", help="compile and run the standalone C++20 CUDA/NVRTC host runner"
     )
     _add_model_arguments(cpp_cmd)
-    cpp_cmd.add_argument("--matmul-mode", choices=("naive", "tiled", "tiled_reg"), default="tiled")
+    cpp_cmd.add_argument(
+        "--matmul-mode", choices=("naive", "tiled", "tiled_reg", "auto"), default="tiled"
+    )
     cpp_cmd.add_argument("--warmup", type=int, default=10)
     cpp_cmd.add_argument("--repeat", type=int, default=50)
     cpp_cmd.set_defaults(handler=_cpp_run)

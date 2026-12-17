@@ -99,7 +99,7 @@ def test_cuda_modern_ops_and_reduction_kernels_match_numpy():
         np.testing.assert_allclose(act64[name], exp64[name], rtol=1e-10, atol=1e-10)
 
 
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg", "auto"])
 def test_cuda_custom_gemm_kernels_match_numpy_non_tile_aligned(matmul_mode):
     from deepcore import GraphBuilder
 
@@ -119,8 +119,10 @@ def test_cuda_custom_gemm_kernels_match_numpy_non_tile_aligned(matmul_mode):
     np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("shape", [(1, 1, 1), (17, 19, 13), (31, 37, 41), (127, 65, 255)])
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
+@pytest.mark.parametrize(
+    "shape", [(1, 1, 1), (17, 19, 13), (31, 37, 41), (127, 65, 255), (256, 256, 256)]
+)
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg", "auto"])
 def test_cuda_gemm_prime_and_nonsquare_match_numpy_and_cublas(shape, matmul_mode):
     from deepcore import GraphBuilder
 
@@ -146,7 +148,7 @@ def test_cuda_gemm_prime_and_nonsquare_match_numpy_and_cublas(shape, matmul_mode
 
 
 @pytest.mark.parametrize("shape", [(4, 0, 5), (17, 0, 13)])
-@pytest.mark.parametrize("matmul_mode", ["cublas", "naive", "tiled", "tiled_reg"])
+@pytest.mark.parametrize("matmul_mode", ["cublas", "naive", "tiled", "tiled_reg", "auto"])
 def test_cuda_gemm_zero_k_returns_zeros(shape, matmul_mode):
     from deepcore import GraphBuilder
 
@@ -166,7 +168,7 @@ def test_cuda_gemm_zero_k_returns_zeros(shape, matmul_mode):
     np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg", "auto"])
 def test_cuda_gemm_fp64_matches_numpy_and_cublas(matmul_mode):
     from deepcore import DType, GraphBuilder
 
@@ -213,3 +215,40 @@ def test_cuda_run_allocated_matches_run_device():
     expected = as_host(backend.run_device(dev_inputs))["c"]
     actual = as_host(backend.run_allocated(dev_inputs, buffers, copy_outputs=False))["c"]
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_cuda_tiled_reg_handles_misaligned_device_pointers():
+    from typing import cast
+
+    from deepcore import GraphBuilder
+    from deepcore.backends.cuda import CudaBackend
+
+    rng = np.random.default_rng(314)
+    m, k, n = 72, 64, 68
+    a_host = rng.normal(0, 0.25, size=(m, k)).astype(np.float32)
+    b_host = rng.normal(0, 0.25, size=(k, n)).astype(np.float32)
+    expected = a_host @ b_host
+
+    builder = GraphBuilder()
+    a = builder.input("a", (m, k))
+    b = builder.input("b", (k, n))
+    graph = builder.build(builder.matmul(a, b, name="c"))
+    backend = cast(
+        CudaBackend, compile_graph(graph, backend="cuda", optimize=False, matmul_mode="tiled_reg")
+    )
+
+    # Create unaligned (+4 byte offset) flat device buffers sharing storage via slice views.
+    a_raw = cp.empty(m * k + 1, dtype=cp.float32)
+    b_raw = cp.empty(k * n + 1, dtype=cp.float32)
+    c_raw = cp.empty(m * n + 1, dtype=cp.float32)
+    a_view = a_raw[1:].reshape(m, k)
+    b_view = b_raw[1:].reshape(k, n)
+    c_view = c_raw[1:].reshape(m, n)
+    a_view[...] = cp.asarray(a_host)
+    b_view[...] = cp.asarray(b_host)
+    assert int(a_view.data.ptr) % 16 != 0
+    assert int(b_view.data.ptr) % 16 != 0
+    assert int(c_view.data.ptr) % 16 != 0
+
+    backend._execute(graph.node("c"), {"a": a_view, "b": b_view}, c_view)
+    np.testing.assert_allclose(cp.asnumpy(c_view), expected, rtol=1e-4, atol=1e-5)

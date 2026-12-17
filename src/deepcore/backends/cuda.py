@@ -18,6 +18,7 @@ from .cuda_codegen import (
     GEMM_TILE_SIZE,
     cuda_kernel_name,
     generate_cuda_source,
+    resolve_matmul_mode,
 )
 
 
@@ -188,7 +189,8 @@ class CudaBackend:
             if max(m, k, n) > np.iinfo(np.int32).max:
                 raise OverflowError("Generated GEMM kernels require dimensions < 2^31")
             tile = GEMM_TILE_SIZE
-            if self.matmul_mode == "tiled_reg":
+            resolved_mode = resolve_matmul_mode(self.graph, node, self.matmul_mode)
+            if resolved_mode == "tiled_reg":
                 grid = ((n + GEMM_REG_BN - 1) // GEMM_REG_BN, (m + GEMM_REG_BM - 1) // GEMM_REG_BM)
             else:
                 grid = ((n + tile - 1) // tile, (m + tile - 1) // tile)

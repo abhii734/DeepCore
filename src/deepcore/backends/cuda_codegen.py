@@ -415,6 +415,101 @@ def _emit_matmul_tiled_reg_kernel(graph: Graph, node: Node) -> list[str]:
     bm, bn, bk = GEMM_REG_BM, GEMM_REG_BN, GEMM_REG_BK
     tm, tn = GEMM_REG_TM, GEMM_REG_TN
     t_dim = GEMM_TILE_SIZE
+    if cuda_type == "float":
+        lines = [
+            f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+            "    const float* a, const float* b, float* c, int m, int k, int n) {",
+            f"  __align__(16) __shared__ float tile_a[{bk}][{bm + 4}];",
+            f"  __align__(16) __shared__ float tile_b[{bk}][{bn + 4}];",
+            f"  const int tid = threadIdx.y * {t_dim} + threadIdx.x;",
+            f"  const int row_base = blockIdx.y * {bm};",
+            f"  const int col_base = blockIdx.x * {bn};",
+            f"  float acc[{tm}][{tn}];",
+            "  #pragma unroll",
+            f"  for (int i = 0; i < {tm}; ++i) {{",
+            "    #pragma unroll",
+            f"    for (int j = 0; j < {tn}; ++j) {{",
+            "      acc[i][j] = 0.0f;",
+            "    }",
+            "  }",
+            "  const int a_row_off = tid >> 2;",
+            "  const int a_col_off = (tid & 3) * 4;",
+            "  const int ga_row = row_base + a_row_off;",
+            "  const bool a_vec = (k & 3) == 0 && (reinterpret_cast<unsigned long long>(a) & 15ULL) == 0ULL;",
+            "  const int b_row_off = tid >> 4;",
+            "  const int b_col_off = (tid & 15) * 4;",
+            "  const int gb_col = col_base + b_col_off;",
+            "  const bool b_vec = (n & 3) == 0 && (reinterpret_cast<unsigned long long>(b) & 15ULL) == 0ULL;",
+            "  const bool c_vec = (n & 3) == 0 && (reinterpret_cast<unsigned long long>(c) & 15ULL) == 0ULL;",
+            f"  const int ty4 = threadIdx.y * {tm};",
+            f"  const int tx4 = threadIdx.x * {tn};",
+            "  const int a_swz = a_row_off ^ (a_col_off & 8);",
+            f"  const int num_tiles = (k + {bk - 1}) / {bk};",
+            "  for (int t = 0; t < num_tiles; ++t) {",
+            f"    const int k_base = t * {bk};",
+            "    const int ga_col = k_base + a_col_off;",
+            "    float4 va;",
+            "    if (a_vec && ga_row < m && ga_col + 3 < k) {",
+            "      va = *reinterpret_cast<const float4*>(&a[ga_row * k + ga_col]);",
+            "    } else {",
+            "      va.x = (ga_row < m && ga_col + 0 < k) ? a[ga_row * k + ga_col + 0] : 0.0f;",
+            "      va.y = (ga_row < m && ga_col + 1 < k) ? a[ga_row * k + ga_col + 1] : 0.0f;",
+            "      va.z = (ga_row < m && ga_col + 2 < k) ? a[ga_row * k + ga_col + 2] : 0.0f;",
+            "      va.w = (ga_row < m && ga_col + 3 < k) ? a[ga_row * k + ga_col + 3] : 0.0f;",
+            "    }",
+            "    tile_a[a_col_off + 0][a_swz] = va.x;",
+            "    tile_a[a_col_off + 1][a_swz] = va.y;",
+            "    tile_a[a_col_off + 2][a_swz] = va.z;",
+            "    tile_a[a_col_off + 3][a_swz] = va.w;",
+            "    const int gb_row = k_base + b_row_off;",
+            "    if (b_vec && gb_row < k && gb_col + 3 < n) {",
+            "      *reinterpret_cast<float4*>(&tile_b[b_row_off][b_col_off]) =",
+            "          *reinterpret_cast<const float4*>(&b[gb_row * n + gb_col]);",
+            "    } else {",
+            "      #pragma unroll",
+            "      for (int s = 0; s < 4; ++s) {",
+            "        tile_b[b_row_off][b_col_off + s] =",
+            "            (gb_row < k && gb_col + s < n) ? b[gb_row * n + gb_col + s] : 0.0f;",
+            "      }",
+            "    }",
+            "    __syncthreads();",
+            "    #pragma unroll",
+            f"    for (int kk = 0; kk < {bk}; ++kk) {{",
+            "      const float4 ra = *reinterpret_cast<const float4*>(&tile_a[kk][ty4 ^ (kk & 8)]);",
+            "      const float4 rb = *reinterpret_cast<const float4*>(&tile_b[kk][tx4]);",
+            "      acc[0][0] += ra.x * rb.x; acc[0][1] += ra.x * rb.y;",
+            "      acc[0][2] += ra.x * rb.z; acc[0][3] += ra.x * rb.w;",
+            "      acc[1][0] += ra.y * rb.x; acc[1][1] += ra.y * rb.y;",
+            "      acc[1][2] += ra.y * rb.z; acc[1][3] += ra.y * rb.w;",
+            "      acc[2][0] += ra.z * rb.x; acc[2][1] += ra.z * rb.y;",
+            "      acc[2][2] += ra.z * rb.z; acc[2][3] += ra.z * rb.w;",
+            "      acc[3][0] += ra.w * rb.x; acc[3][1] += ra.w * rb.y;",
+            "      acc[3][2] += ra.w * rb.z; acc[3][3] += ra.w * rb.w;",
+            "    }",
+            "    __syncthreads();",
+            "  }",
+            "  const int out_col = col_base + tx4;",
+            "  #pragma unroll",
+            f"  for (int i = 0; i < {tm}; ++i) {{",
+            "    const int out_row = row_base + ty4 + i;",
+            "    if (out_row < m) {",
+            "      if (c_vec && out_col + 3 < n) {",
+            "        *reinterpret_cast<float4*>(&c[out_row * n + out_col]) =",
+            "            make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);",
+            "      } else {",
+            "        #pragma unroll",
+            f"        for (int j = 0; j < {tn}; ++j) {{",
+            "          if (out_col + j < n) {",
+            "            c[out_row * n + out_col + j] = acc[i][j];",
+            "          }",
+            "        }",
+            "      }",
+            "    }",
+            "  }",
+            "}",
+            "",
+        ]
+        return lines
     return [
         f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
         f"    const {cuda_type}* a, const {cuda_type}* b, {cuda_type}* c, int m, int k, int n) {{",
@@ -490,12 +585,44 @@ def _emit_matmul_tiled_reg_kernel(graph: Graph, node: Node) -> list[str]:
     ]
 
 
+def select_matmul_mode(m: int, k: int, n: int, dtype: DType) -> str:
+    """Select naive, tiled, or tiled_reg GEMM based on measured GPU shape regimes."""
+
+    if k == 0 or m == 0 or n == 0:
+        return "naive"
+    block_count_reg = math.ceil(m / GEMM_REG_BM) * math.ceil(n / GEMM_REG_BN)
+    if dtype is DType.FLOAT64:
+        if k <= 16 or min(m, n) < 16 or (m * k * n <= 128**3 and k <= 128):
+            return "naive"
+        if block_count_reg >= 64 and min(m, n) > 32 and k >= 512:
+            return "tiled_reg"
+        return "tiled"
+    if k <= 16 or min(m, n) < 16 or (n <= 32 and k >= 64) or m * k * n <= 32**3:
+        return "naive"
+    if min(m, n) > 32 and (block_count_reg >= 9 or (block_count_reg >= 4 and k >= 512)):
+        return "tiled_reg"
+    return "tiled"
+
+
+def resolve_matmul_mode(graph: Graph, node: Node, matmul_mode: str) -> str:
+    """Resolve explicit or 'auto' matmul_mode for a specific MATMUL graph node."""
+
+    if matmul_mode != "auto":
+        return matmul_mode
+    a_type = graph.node(node.inputs[0]).output_type
+    b_type = graph.node(node.inputs[1]).output_type
+    m, k = a_type.shape
+    n = b_type.shape[1]
+    return select_matmul_mode(m, k, n, a_type.dtype)
+
+
 def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
     """Generate CUDA C++ kernels for fused elementwise, reduction, and optional GEMM ops."""
 
-    if matmul_mode not in {"cublas", "naive", "tiled", "tiled_reg"}:
+    if matmul_mode not in {"cublas", "naive", "tiled", "tiled_reg", "auto"}:
         raise ValueError(
-            f"Unknown matmul_mode {matmul_mode!r}; expected 'cublas', 'naive', 'tiled', or 'tiled_reg'"
+            "Unknown matmul_mode "
+            f"{matmul_mode!r}; expected 'cublas', 'naive', 'tiled', 'tiled_reg', or 'auto'"
         )
     lines = [
         "// Generated by DeepCore. Do not edit.",
@@ -521,9 +648,10 @@ def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
         elif node.op is Op.SUM:
             lines.extend(_emit_sum_kernel(graph, node))
         elif node.op is Op.MATMUL:
-            if matmul_mode == "naive":
+            resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
+            if resolved_mode == "naive":
                 lines.extend(_emit_matmul_naive_kernel(graph, node))
-            elif matmul_mode == "tiled":
+            elif resolved_mode == "tiled":
                 lines.extend(_emit_matmul_tiled_kernel(graph, node))
             else:
                 lines.extend(_emit_matmul_tiled_reg_kernel(graph, node))

@@ -200,6 +200,9 @@ def test_gemm_benchmark_command_writes_measurements(monkeypatch, tmp_path):
     assert "end_to_end_host" in payload["results"][0]["tiled"]
     assert "tiled_reg" in payload["results"][0]
     assert payload["results"][0]["tiled_reg"]["max_abs_error_vs_cublas"] == 0.0
+    assert "auto" in payload["results"][0]
+    assert payload["results"][0]["auto"]["selected_mode"] in {"naive", "tiled", "tiled_reg"}
+    assert payload["results"][0]["auto"]["max_abs_error_vs_cublas"] == 0.0
 
     nonsquare_dest = tmp_path / "gemm_nonsquare.json"
     assert (
