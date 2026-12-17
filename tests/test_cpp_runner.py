@@ -26,13 +26,16 @@ def test_export_execution_plan_emits_manifest_and_kernels(tmp_path):
     graph = optimize_graph(builder.build(out, total))
     inputs = {"x": np.arange(8, dtype=np.float32).reshape(2, 4)}
 
-    plan_path = export_execution_plan(graph, inputs, tmp_path, matmul_mode="tiled")
+    plan_path = export_execution_plan(graph, inputs, tmp_path, matmul_mode="tiled_reg")
     text = plan_path.read_text(encoding="utf-8")
     assert "CUDA_SOURCE" in text
     assert "BUFFER" in text
     assert "OP " in text
     assert "OUTPUT " in text
     assert (tmp_path / "kernels.cu").is_file()
+    assert "double acc[4][4]" in (tmp_path / "kernels.cu").read_text(
+        encoding="utf-8"
+    ) or "float acc[4][4]" in (tmp_path / "kernels.cu").read_text(encoding="utf-8")
 
     with pytest.raises(ValueError, match="matmul_mode"):
         export_execution_plan(graph, inputs, tmp_path, matmul_mode="cublas")

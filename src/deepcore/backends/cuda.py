@@ -11,7 +11,14 @@ import numpy as np
 
 from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
-from .cuda_codegen import CUSTOM_KERNEL_OPS, GEMM_TILE_SIZE, cuda_kernel_name, generate_cuda_source
+from .cuda_codegen import (
+    CUSTOM_KERNEL_OPS,
+    GEMM_REG_BM,
+    GEMM_REG_BN,
+    GEMM_TILE_SIZE,
+    cuda_kernel_name,
+    generate_cuda_source,
+)
 
 
 def _load_cupy() -> Any:
@@ -181,7 +188,10 @@ class CudaBackend:
             if max(m, k, n) > np.iinfo(np.int32).max:
                 raise OverflowError("Generated GEMM kernels require dimensions < 2^31")
             tile = GEMM_TILE_SIZE
-            grid = ((n + tile - 1) // tile, (m + tile - 1) // tile)
+            if self.matmul_mode == "tiled_reg":
+                grid = ((n + GEMM_REG_BN - 1) // GEMM_REG_BN, (m + GEMM_REG_BM - 1) // GEMM_REG_BM)
+            else:
+                grid = ((n + tile - 1) // tile, (m + tile - 1) // tile)
             self._kernels[node.id](
                 grid,
                 (tile, tile),

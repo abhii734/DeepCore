@@ -99,7 +99,7 @@ def test_cuda_modern_ops_and_reduction_kernels_match_numpy():
         np.testing.assert_allclose(act64[name], exp64[name], rtol=1e-10, atol=1e-10)
 
 
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled"])
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
 def test_cuda_custom_gemm_kernels_match_numpy_non_tile_aligned(matmul_mode):
     from deepcore import GraphBuilder
 
@@ -120,7 +120,7 @@ def test_cuda_custom_gemm_kernels_match_numpy_non_tile_aligned(matmul_mode):
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 1), (17, 19, 13), (31, 37, 41), (127, 65, 255)])
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled"])
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
 def test_cuda_gemm_prime_and_nonsquare_match_numpy_and_cublas(shape, matmul_mode):
     from deepcore import GraphBuilder
 
@@ -146,7 +146,7 @@ def test_cuda_gemm_prime_and_nonsquare_match_numpy_and_cublas(shape, matmul_mode
 
 
 @pytest.mark.parametrize("shape", [(4, 0, 5), (17, 0, 13)])
-@pytest.mark.parametrize("matmul_mode", ["cublas", "naive", "tiled"])
+@pytest.mark.parametrize("matmul_mode", ["cublas", "naive", "tiled", "tiled_reg"])
 def test_cuda_gemm_zero_k_returns_zeros(shape, matmul_mode):
     from deepcore import GraphBuilder
 
@@ -166,7 +166,7 @@ def test_cuda_gemm_zero_k_returns_zeros(shape, matmul_mode):
     np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("matmul_mode", ["naive", "tiled"])
+@pytest.mark.parametrize("matmul_mode", ["naive", "tiled", "tiled_reg"])
 def test_cuda_gemm_fp64_matches_numpy_and_cublas(matmul_mode):
     from deepcore import DType, GraphBuilder
 

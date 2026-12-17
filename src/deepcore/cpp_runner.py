@@ -14,7 +14,13 @@ from typing import Any
 
 import numpy as np
 
-from .backends.cuda_codegen import GEMM_TILE_SIZE, cuda_kernel_name, generate_cuda_source
+from .backends.cuda_codegen import (
+    GEMM_REG_BM,
+    GEMM_REG_BN,
+    GEMM_TILE_SIZE,
+    cuda_kernel_name,
+    generate_cuda_source,
+)
 from .evaluate import constant_array, normalize_numpy_inputs
 from .ir import Graph, Op
 from .memory import MemoryPlan, plan_memory
@@ -34,7 +40,13 @@ class CppRunResult:
     stdout: str
 
 
-def _op_launch_spec(graph: Graph, node: Any, memory_plan: MemoryPlan) -> str:
+def _op_launch_spec(
+    graph: Graph,
+    node: Any,
+    memory_plan: MemoryPlan,
+    *,
+    matmul_mode: str = "tiled",
+) -> str:
     out_buf_id = memory_plan.assignments[node.id].buffer_id
     kernel_name = cuda_kernel_name(node.id)
     if node.op is Op.FUSED:
@@ -51,8 +63,12 @@ def _op_launch_spec(graph: Graph, node: Any, memory_plan: MemoryPlan) -> str:
         m, k = graph.node(node.inputs[0]).output_type.shape
         n = graph.node(node.inputs[1]).output_type.shape[1]
         tile = GEMM_TILE_SIZE
-        grid_x = (n + tile - 1) // tile if m > 0 and n > 0 else 0
-        grid_y = (m + tile - 1) // tile if m > 0 and n > 0 else 0
+        if matmul_mode == "tiled_reg":
+            grid_x = (n + GEMM_REG_BN - 1) // GEMM_REG_BN if m > 0 and n > 0 else 0
+            grid_y = (m + GEMM_REG_BM - 1) // GEMM_REG_BM if m > 0 and n > 0 else 0
+        else:
+            grid_x = (n + tile - 1) // tile if m > 0 and n > 0 else 0
+            grid_y = (m + tile - 1) // tile if m > 0 and n > 0 else 0
         scalars = [m, k, n]
         in_ids = list(node.inputs)
         return (
@@ -112,8 +128,8 @@ def export_execution_plan(
 ) -> Path:
     """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
 
-    if matmul_mode not in {"naive", "tiled"}:
-        raise ValueError("C++ runner requires matmul_mode 'naive' or 'tiled'")
+    if matmul_mode not in {"naive", "tiled", "tiled_reg"}:
+        raise ValueError("C++ runner requires matmul_mode 'naive', 'tiled', or 'tiled_reg'")
     dest = Path(destination)
     dest.mkdir(parents=True, exist_ok=True)
     normalized = normalize_numpy_inputs(graph, inputs)
@@ -145,7 +161,7 @@ def export_execution_plan(
     for node in graph.nodes:
         if node.op in {Op.INPUT, Op.CONSTANT}:
             continue
-        lines.append(_op_launch_spec(graph, node, memory_plan))
+        lines.append(_op_launch_spec(graph, node, memory_plan, matmul_mode=matmul_mode))
 
     for out_name in graph.outputs:
         alloc = memory_plan.assignments[out_name]
