@@ -146,5 +146,6 @@ def test_select_matmul_mode_and_auto_codegen():
     auto_src = generate_cuda_source(
         builder.build(builder.matmul(a, b, name="c")), matmul_mode="auto"
     )
-    assert "__align__(16) __shared__ float tile_a[16][68]" in auto_src
+    assert "__align__(16) __shared__ float tile_a[2][16][68]" in auto_src
+    assert "__align__(16) __shared__ float tile_b[2][16][68]" in auto_src
     assert "make_float4" in auto_src

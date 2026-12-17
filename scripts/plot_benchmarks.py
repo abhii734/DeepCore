@@ -174,7 +174,7 @@ def plot_architecture() -> None:
         2.8,
         1.2,
         "4b. CuPy + NVRTC",
-        ["Fused + Warp Reductions", "Tiled GEMM + cuBLAS"],
+        ["Fused + Warp Reductions", "Pipelined GEMM + cuBLAS"],
         ACCENT_GREEN,
     )
     draw_box(
@@ -194,8 +194,8 @@ def plot_architecture() -> None:
         1.4,
         "Verification & Hardware Evidence",
         [
-            "98 Unit / Differential / Fuzzing / ONNX Runtime / GPU Tests (93.86% Branch Coverage)",
-            "CUDA-Event Device Timing  •  Nsight Compute (ncu) Counters  •  Ruff + ty Static Gates",
+            "138 Unit / Differential / Fuzzing / ONNX Runtime / GPU Tests (94.03% Branch Coverage)",
+            "CUDA Graph Paired Trials  •  Nsight Compute (ncu) Counters  •  Ruff + ty Static Gates",
         ],
         BORDER,
         title_color=TEXT,
@@ -422,11 +422,113 @@ def plot_gemm_scaling() -> None:
     plt.close(fig)
 
 
+def plot_stage1d_gemm() -> None:
+    cg_path = ROOT / "benchmarks" / "results" / "stage1d-cuda-graph.json"
+    if not cg_path.exists():
+        return
+    cg = json.loads(cg_path.read_text(encoding="utf-8"))
+    core = cg["core_3way_cuda_graph"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 4.7), dpi=220)
+    fig.patch.set_facecolor(BG)
+    _style_ax(ax1)
+    _style_ax(ax2)
+
+    stages = [
+        "Stage 1A\nNaive",
+        "Stage 1A\n16x16 Tiled",
+        "Stage 1B\n4x4 Reg Tile",
+        "Stage 1C\n+float4/Swz",
+        "Stage 1D\n+2-Stage Pipe",
+        "cuBLAS\n(Reference)",
+    ]
+    ncu_us = [743.74, 562.14, 225.34, 108.93, 100.90, 96.77]
+    stage_colors = [
+        ACCENT_ORANGE,
+        "#D29922",
+        ACCENT_PURPLE,
+        ACCENT_BLUE,
+        ACCENT_GREEN,
+        "#8B949E",
+    ]
+    bars1 = ax1.bar(stages, ncu_us, color=stage_colors, width=0.58, edgecolor=BORDER)
+    ax1.set_title(
+        "Nsight Compute Kernel Duration: 512x512x512 FP32", fontsize=10.5, fontweight="bold", pad=10
+    )
+    ax1.set_ylabel("Isolated Kernel Duration (us, lower is better)", fontsize=9.2)
+    ax1.set_ylim(0, max(ncu_us) * 1.18)
+    ax1.tick_params(axis="x", labelsize=8.1)
+    for bar, val in zip(bars1, ncu_us, strict=True):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2,
+            val + 14,
+            f"{val:.1f} us",
+            ha="center",
+            va="bottom",
+            color=TEXT,
+            fontsize=8.2,
+            fontweight="bold",
+        )
+
+    sizes = [f"{r['size']}x{r['size']}" for r in core]
+    x = np.arange(len(sizes))
+    width = 0.25
+    f_med = [r["frozen"]["median_us"] for r in core]
+    d_med = [r["stage1d"]["median_us"] for r in core]
+    c_med = [r["cublas"]["median_us"] for r in core]
+
+    b1 = ax2.bar(
+        x - width, f_med, width, label="Frozen Stage 1C", color=ACCENT_ORANGE, edgecolor=BORDER
+    )
+    b2 = ax2.bar(
+        x, d_med, width, label="Stage 1D (Pipelined)", color=ACCENT_GREEN, edgecolor=BORDER
+    )
+    b3 = ax2.bar(
+        x + width,
+        c_med,
+        width,
+        label="cuBLAS (cublasSgemm_v2)",
+        color=ACCENT_BLUE,
+        edgecolor=BORDER,
+    )
+    ax2.set_xticks(x, sizes)
+    ax2.set_title(
+        "CUDA Graph Paired Replay (N=100, FP32)", fontsize=10.5, fontweight="bold", pad=10
+    )
+    ax2.set_ylabel("Median Per-GEMM Latency (us, lower is better)", fontsize=9.2)
+    ax2.set_ylim(0, max(f_med) * 1.2)
+    ax2.legend(facecolor=CARD, edgecolor=BORDER, labelcolor=TEXT, fontsize=8.1)
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            val = bar.get_height()
+            ax2.text(
+                bar.get_x() + bar.get_width() / 2,
+                val + 14,
+                f"{val:.1f}",
+                ha="center",
+                va="bottom",
+                color=TEXT,
+                fontsize=7.6,
+            )
+
+    fig.suptitle(
+        "RTX 2050 Custom GEMM Progression: Nsight Compute & Paired CUDA Graph Replay",
+        color=TEXT,
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(IMG_DIR / "rtx2050_stage1d_gemm.png", dpi=220, facecolor=BG)
+    plt.close(fig)
+
+
 def main() -> None:
     IMG_DIR.mkdir(parents=True, exist_ok=True)
     plot_architecture()
     plot_mlp_and_ncu()
     plot_gemm_scaling()
+    plot_stage1d_gemm()
     print("Generated images in", IMG_DIR)
 
 

@@ -27,12 +27,10 @@ This document maps implementation evidence to competencies commonly exercised by
 
 ## What this project does not prove
 
-- Production-level C++ host engineering: the host/runtime is Python; generated device code is CUDA C++.
-- Handwritten GEMM, convolution, attention, or reduction optimization: those operations currently delegate to libraries.
-- Training/autodiff expertise: this repository is inference-only.
-- Dynamic shapes, distributed/multi-GPU execution, or deployment at scale.
-- A measured speedup until raw results have been captured on named hardware.
-- Nsight profiling expertise until profiles and metric interpretations are added.
+- **Production cuBLAS parity across all sizes:** While DeepCore's Stage 1D pipelined `4×4` register-tiled GEMM improves substantially over naive/tiled baselines and is competitive at small/medium sizes (`256³`, `512³`), `cuBLAS` remains clearly ahead at large matrix dimensions (`1024³`: `572.7 µs` vs `735.6 µs` CUDA Graph; `589.6 µs` vs `759.8 µs` Nsight Compute).
+- **Optimal dispatch or Tensor Core (`WMMA`) coverage:** `select_matmul_mode` selects across DeepCore's three custom kernels using a frozen heuristic calibrated to an empirical oracle (`min(naive, tiled, tiled_reg)`); FP16 Tensor Cores, split-K, and `8×8` register tiles are not yet implemented.
+- **Training/autodiff, conv, or attention:** DeepCore is strictly inference-only with static shapes and rank-2 matmul; no convolution, attention, multi-GPU, or distributed execution.
+- **Hardware generality:** All GPU/CUDA Graph/Nsight Compute numbers are measured on a single `NVIDIA GeForce RTX 2050` (Ampere CC `8.6`, `16` SMs) under Windows 11 and do not establish portability of thresholds to datacenter GPUs.
 
 These boundaries are strengths in an interview when paired with a concrete next step; hiding them is not.
 

@@ -26,6 +26,7 @@ Serialization is versioned JSON-compatible data. Optimized graphs, including nes
 input graph
   -> dead-code elimination
   -> bounded constant folding
+  -> common subexpression elimination
   -> dead-code elimination
   -> elementwise fusion
 ```
@@ -90,7 +91,7 @@ The NumPy `FUSED` fallback executes nested operations in order and writes only t
 
 ## 6. CUDA generation and execution
 
-`cuda_codegen.py` emits one `extern "C" __global__` function per fused region. Kernels use a grid-stride loop so any supported output size can be handled with a bounded grid.
+`cuda_codegen.py` emits CUDA C++ kernels for fused elementwise regions, warp-shuffle/shared-memory reductions (`sum`, `softmax`, `layernorm`), and custom rank-2 GEMM (`naive`, `16x16` `tiled`, `64x64`/`4x4` software-pipelined `tiled_reg`, and empirical-oracle shape-aware `auto`). Elementwise fused kernels use a grid-stride loop so any supported output size can be handled with a bounded grid.
 
 For each output coordinate, the generator maps the linear output index back to coordinates. An external input uses trailing-axis broadcasting:
 
@@ -120,7 +121,9 @@ The CuPy runtime:
 5. Returns independent device-array copies.
 6. Exposes current-stream synchronization for correct timing.
 
-Matmul, reductions, and unfused primitive operations use CuPy rather than pretending to be custom GEMM or reduction kernels. Unsupported dtypes fail explicitly.
+`reshape` and `transpose` delegate to CuPy, while `matmul` defaults to `cublas` (`cp.matmul`) and explicitly exposes `naive`, `tiled`, `tiled_reg`, and `auto` custom CUDA kernels. Unsupported dtypes fail explicitly.
+
+DeepCore also includes a standalone **C++20 CUDA Driver + NVRTC host runner** (`cpp/deepcore_runner.cpp`, wrapped by `src/deepcore/cpp_runner.py`) that executes exported `.dplan` manifests and pre-allocated buffer pools directly with zero Python dispatch inside the timed loop.
 
 ## 7. Backend-neutral compilation
 
@@ -128,4 +131,4 @@ Matmul, reductions, and unfused primitive operations use CuPy rather than preten
 
 ## 8. Deliberate boundaries
 
-The present architecture does not attempt automatic differentiation, dynamic shape symbolic reasoning, layout selection, convolution, attention, multi-GPU scheduling, distributed execution, or a standalone C++ host ABI. Adding any of these without preserving the existing correctness contracts would reduce, rather than increase, the project's technical credibility.
+The present architecture does not attempt automatic differentiation, dynamic shape symbolic reasoning, Tensor Core (`WMMA`/`MMA`) GEMM, convolution, attention, multi-GPU scheduling, or distributed execution. GEMM `tiled_reg` uses FP32 2-stage software pipelining with `4×4` register blocking, while FP64 falls back to unvectorized `tiled_reg` / `tiled` / `naive`. Adding any new capability without preserving the existing correctness contracts would reduce, rather than increase, the project's technical credibility.
