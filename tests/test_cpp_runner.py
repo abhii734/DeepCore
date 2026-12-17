@@ -90,7 +90,9 @@ def test_export_execution_plan_emits_manifest_and_kernels(tmp_path):
             cg, matmul_mode="auto"
         )
         mm_line = next(
-            line for line in c_plan.read_text(encoding="utf-8").splitlines() if line.startswith("OP ")
+            line
+            for line in c_plan.read_text(encoding="utf-8").splitlines()
+            if line.startswith("OP ")
         )
         parts = mm_line.split()
         assert (int(parts[4]), int(parts[5])) == expected_grid

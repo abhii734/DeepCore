@@ -23,6 +23,9 @@ benchmarks/results/*.json
 !benchmarks/results/.gitkeep
 !benchmarks/results/cuda-mlp.json
 !benchmarks/results/cuda-gemm.json
+!benchmarks/results/cuda-gemm-stage1*.json
+!benchmarks/results/phase1-*.json
+!benchmarks/results/stage1d-*.json
 benchmarks/results/*.ncu-rep
 
 # Generated CUDA output
