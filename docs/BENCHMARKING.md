@@ -45,7 +45,7 @@ uv run deepcore benchmark \
   --output benchmarks/results/cuda-mlp.json
 ```
 
-GEMM (`naive`, `tiled`, `cublas`, supporting `--shapes MxKxN` and `--dtype`):
+GEMM (`naive`, `tiled`, `tiled_reg`, `auto`, `cublas`, supporting `--shapes MxKxN` and `--dtype`):
 
 ```bash
 uv run deepcore gemm-benchmark \

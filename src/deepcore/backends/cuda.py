@@ -13,12 +13,9 @@ from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
 from .cuda_codegen import (
     CUSTOM_KERNEL_OPS,
-    GEMM_REG_BM,
-    GEMM_REG_BN,
-    GEMM_TILE_SIZE,
     cuda_kernel_name,
     generate_cuda_source,
-    resolve_matmul_mode,
+    matmul_launch_dims,
 )
 
 
@@ -188,15 +185,10 @@ class CudaBackend:
                 return out
             if max(m, k, n) > np.iinfo(np.int32).max:
                 raise OverflowError("Generated GEMM kernels require dimensions < 2^31")
-            tile = GEMM_TILE_SIZE
-            resolved_mode = resolve_matmul_mode(self.graph, node, self.matmul_mode)
-            if resolved_mode == "tiled_reg":
-                grid = ((n + GEMM_REG_BN - 1) // GEMM_REG_BN, (m + GEMM_REG_BM - 1) // GEMM_REG_BM)
-            else:
-                grid = ((n + tile - 1) // tile, (m + tile - 1) // tile)
+            grid, block = matmul_launch_dims(self.graph, node, self.matmul_mode)
             self._kernels[node.id](
                 grid,
-                (tile, tile),
+                block,
                 (operands[0], operands[1], out, np.int32(m), np.int32(k), np.int32(n)),
             )
             return out

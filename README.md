@@ -52,8 +52,10 @@ input graph
 - **Rank-2 `matmul` (`naive`, `tiled`, `tiled_reg`, `auto`, `cublas`):**
   - `naive`: Reference unblocked kernel (`16×16` blocks).
   - `tiled`: `16×16` shared-memory blocked baseline (`tile_a[16][16]`, `tile_b[16][16]`).
-  - `tiled_reg` (Stage 1D): `64×64` output tile (`BM=64, BN=64, BK=16`, `16×16` threads, `4×4` register blocking/thread), XOR-swizzled + 4-float-padded shared tiles, 16-byte-aligned `float4` global/shared transfers (`LDG.E.128`, `STS.128`, `LDS.128`, `STG.E.128`) with scalar fallbacks for misaligned pointers or unaligned shapes, and **2-stage software-pipelined shared double buffering** (`tile_a[2][16][68]`, `tile_b[2][16][68]`).
-  - `auto` (frozen `select_matmul_mode` on commit `bfb023b`): Shape/dtype selector across DeepCore's three custom kernels (`cublas` remains an explicit reference mode).
+  - `tiled_reg` (Stage 1D + Stage 1E): Adaptive dual-tile FP32 emitter with two verified register-blocked paths:
+    - **`64×64` CTA / `4×4` register tile (`16×16` threads):** XOR-swizzled + 4-float-padded 2-stage software-pipelined shared double buffering (`tile_a[2][16][68]`, `tile_b[2][16][68]`), `float4` (`LDG.E.128`/`STS.128`/`LDS.128`/`STG.E.128`) transfers with scalar edge/unaligned fallbacks for arbitrary small, irregular, or shallow-`K` matrices.
+    - **`128×64` CTA / `8×8` register tile (`8×16` threads + `GROUP_M = 4` CTA L2 swizzling):** Activated for `M >= 512, N >= 256, K >= 256, grid_128x64 >= 32` (`tile_a[2][16][132]`, `tile_b[2][16][68]`), halving shared wavefronts and cutting `1024³` DRAM read traffic by `3.41×` over Stage 1D.
+  - `auto` (Candidate B FP32 + frozen FP64 `select_matmul_mode`): Shape/dtype selector across `naive`, `tiled`, and `tiled_reg` (`cublas` remains an explicit reference mode), calibrated on a `32`-shape calibration dataset and frozen (`0e8d0c91...`) prior to untouched holdout validation.
 
 Execution runs through either:
 1. **`CudaBackend` ([`src/deepcore/backends/cuda.py`](src/deepcore/backends/cuda.py)):** CuPy buffers, NVRTC `RawModule`, explicit `run_allocated(..., copy_outputs=False)` vs. `run_device()` vs. `run()`.
@@ -66,7 +68,7 @@ Execution runs through either:
 Correctness is enforced via differential testing ([`docs/TESTING.md`](docs/TESTING.md)):
 - **NumPy Differential Oracle ([`evaluate.py`](src/deepcore/evaluate.py)):** Every CPU/GPU optimization and backend is checked against unoptimized NumPy execution (`rtol=2e-5, atol=2e-5` for FP32 elementwise/GEMM edge cases, `rtol=1e-4` for large reduction/GEMM chains, `rtol=1e-10, atol=1e-10` for FP64 GEMM).
 - **Adversarial & Fuzz Coverage:** Scalar/empty tensors, `K=0` GEMMs, non-square & prime dimensions (`1×1×1`, `17×19×13`, `31×37×41`, `127×65×255`), intentionally misaligned (`+4` byte offset) device slice views, shared intermediates, multi-output graphs, NaN/Inf/signed-zero propagation, pass idempotence, JSON round-trips, random multi-branch DAG fuzzing, and ONNX Runtime equivalence.
-- **Verified Suite (`scripts/check.py --cuda`):** `ruff format`, `ruff check`, `ty check`, **`138` CPU+GPU tests** (**`94.03%`** branch coverage), **`45` CUDA hardware tests**, and CPU/CUDA CLI demos all pass.
+- **Verified Suite (`scripts/check.py --cuda`):** `ruff format`, `ruff check`, `ty check`, **`138` CPU+GPU tests** (**`94.05%`** branch coverage), **`45` CUDA hardware tests**, and CPU/CUDA CLI demos all pass.
 
 ---
 
@@ -94,7 +96,7 @@ DeepCore enforces explicit separation across four measurement layers ([`docs/BEN
 |---|---:|---:|---:|---|
 | End-to-end host wall-clock (`run()`, incl. H2D, 100 repeats) | `0.201 ms` | `0.171 ms` | **1.18×** | [`cuda-mlp.json`](benchmarks/results/cuda-mlp.json) |
 | Device CUDA events (`run_device()`, 100 repeats) | `0.111 ms` | `0.082 ms` | **1.35×** | [`cuda-mlp.json`](benchmarks/results/cuda-mlp.json) |
-| Standalone C++20 NVRTC runner (`tiled` GEMM + fused) | — | `0.087 ms` (`0.031 ms` w/ `tiled_reg`) | — | `deepcore cpp-run` |
+| Standalone C++20 NVRTC runner (`tiled` GEMM + fused) | — | `0.085 ms` (`0.026 ms` w/ `tiled_reg`) | — | `deepcore cpp-run` |
 | **Nsight Compute (`ncu`)** elementwise stage only | `24.97 µs` (`4` launches) | `6.82 µs` (`1` launch) | **3.66×** | `scripts/profile_ncu.py` |
 
 Eliminating 3 intermediate DRAM round-trips drops modeled graph-visible activation memory from `1,310,720` to `524,288` bytes; `cupy_add`/`relu`/`mul`/`tanh` were DRAM-bound (`71.7%–72.7%`), while the fused kernel keeps intermediates in registers (`16` regs/thread, `100%` theoretical occupancy).
@@ -111,12 +113,13 @@ Eliminating 3 intermediate DRAM round-trips drops modeled graph-visible activati
 | Stage 1A `16×16 tiled` | `562.14 µs` | `1.25` IPC / `18.7` cyc `mio_throttle` | — | — | `0.5` FMA/LDS saturates shared pipe |
 | Stage 1B `tiled_reg` (`4×4`) | `225.34 µs` | `1.44` IPC / `6.2` cyc `mio_throttle` | — | — | `4×` arithmetic reuse (`2.0` FMA/LDS) |
 | Stage 1C `+float4 + XOR swizzle` (Frozen `bfb023b`) | `108.93 µs` | `2.16` IPC / `2.68` warps stalled | `809.82 µs` | `2.25` IPC / `3.88` warps stalled | `LDS.128` exposes sync `LDG` (`22,542` stall samp) |
-| **Stage 1D `+2-stage software pipeline`** | **`100.90 µs`** | **`2.45` IPC / `0.23` warps stalled** | **`759.81 µs`** | **`2.53` IPC / `0.40` warps stalled** | `-90%` `long_scoreboard`; hits `4×4` MIO (`86.7%`) |
-| `cuBLAS` reference (`ampere_sgemm`) | **`96.77 µs`** | `2.41` IPC / `0.40` (`64×64_nn`) | **`589.60 µs`** | `2.92` IPC / `0.10` (`128×64_nn`) | `8×8` reg tile (`2.6×` fewer shared wavefronts) |
+| `Stage 1D +2-stage software pipeline` | **`100.90 µs`** | **`2.49` IPC / `0.23` warps stalled** | **`759.81 µs`** | **`2.59` IPC / `0.40` warps stalled** | `-90%` `long_scoreboard`; hits `4×4` MIO & `64×64` DRAM limit |
+| `Stage 1E +128×64 8×8 + GROUP_M=4` *(P0 warm)* | **`65.44 µs`** | **`2.69` IPC / `0.14` `long_sb`** (`inst`) | **`470.59 µs`** | **`2.89` IPC / `0.24` `long_sb`** (`inst`) | **`3.41×` less DRAM read (`19.58` MB), `80.1%` L2 hit, `63.0%` FMA** |
+| `cuBLAS` reference *(cold / P0 warm)* | `96.54 / 83.62 µs` | `64×64_nn` (`126` reg) | `591.04 / 483.58 µs` | `128×64_nn` (`122` reg) | Higher SM occupancy (`31.2%` vs. `23.4%`) & lower reg/smem limit |
 
-#### Paired Randomized CUDA Graph Replay (`N = 100` trials/shape, FP32, `cublasSgemm_v2` reference)
+#### Paired Randomized CUDA Graph Replay (`N = 100` trials/shape, FP32, `cublasSgemm_v2` reference, normalized per GEMM over `50`/`20` ops)
 
-From [`benchmarks/results/stage1d-cuda-graph.json`](benchmarks/results/stage1d-cuda-graph.json):
+From [`benchmarks/results/stage1d-cuda-graph.json`](benchmarks/results/stage1d-cuda-graph.json) (`k_reps = 50` at `256³`/`512³`, `20` at `1024³`):
 
 | Shape (`M×K×N`) | Frozen Stage 1C Med (`95% CI`) | Stage 1D Med (`95% CI`) | `cuBLAS` Med (`95% CI`) | Paired `s1d − frozen` (`s1d` wins) | Paired `s1d − cublas` (`s1d` wins) |
 | --- | ---: | ---: | ---: | --- | --- |
@@ -124,7 +127,8 @@ From [`benchmarks/results/stage1d-cuda-graph.json`](benchmarks/results/stage1d-c
 | `512×512×512` (`50`-op) | `97.79 µs` `[97.71, 97.96]` | **`90.02 µs`** `[89.87, 90.08]` | `93.31 µs` `[93.12, 93.68]` | **`-7.86 µs`** (`100/100`) | `-3.13 µs` (`100/100`) |
 | `1024×1024×1024` (`20`-op) | `790.04 µs` `[787.92, 791.68]` | `735.62 µs` `[733.84, 736.61]` | **`572.70 µs`** `[570.70, 574.41]` | **`-54.07 µs`** (`100/100`) | **`+162.19 µs`** (`0/100`) |
 
-In an **independent 14-shape validation suite** (`384³`, `768³`, `512×768×384`, `256×768×256`, `67×179×97`, `293×181×311`, `128×16×256`, etc., `60` paired trials/shape, [`stage1d-cuda-graph.json`](benchmarks/results/stage1d-cuda-graph.json)), Stage 1D improved **14/14 unseen shapes** (e.g., `256×768×256` accelerated **`1.909×`**, `68.43 -> 35.85 µs`) with `0.0` numerical drift relative to frozen Stage 1C. A dedicated `512³` controlled follow-up ([`stage1d-512-controlled.json`](benchmarks/results/stage1d-512-controlled.json), `N=200` 3-way randomized CUDA Graph trials + application-replay NCU with `--cache-control none --clock-control none`) reconciles both harnesses under warm L2 steady state: `stage1d` `89.97 µs` (`81.60 µs` NCU / `147.6k` cycles) < `cuBLAS` `93.45 µs` (`83.68 µs` NCU / `151.7k` cycles) < `frozen` `98.45 µs` (`89.12 µs` NCU / `162.9k` cycles), while cold-cache NCU and `1024³` (`572.7 vs 735.6 µs`) stay `cuBLAS`-led. Separate `kernel_only`, `run_device`, and `end_to_end_host` runs are preserved in [`benchmarks/results/stage1d-gemm.json`](benchmarks/results/stage1d-gemm.json) and [`stage1d-gemm-fp64.json`](benchmarks/results/stage1d-gemm-fp64.json).
+- **Stage 1E (`Exp 9`) vs. frozen Stage 1D & `cuBLAS` (`N=80` paired CUDA Graph + P0 NCU, [`STAGE1E_EXPERIMENT_LOG.md`](docs/STAGE1E_EXPERIMENT_LOG.md)):** Adding `128×64` CTA / `8×8` register blocking with `GROUP_M = 4` L2 CTA swizzling (`_use_large_fp32_tiled_reg`: `M >= 512, N >= 256, K >= 256, grid_128x64 >= 32`) cut `512³` from `93.05` to `76.14 µs` (`1.222×` vs. Stage 1D, `96.36 µs` `cuBLAS`), `1024³` from `750.71` to `576.84 µs` (`1.301×` vs. Stage 1D, `592.79 µs` `cuBLAS`), and `768×512×1024` from `279.86` to `216.75 µs` (`1.291×`). On the 8-shape unseen validation suite ([`stage1e-exp9-unseen.json`](benchmarks/results/stage1e-exp9-unseen.json)), all `5/5` shapes activating `Exp 9` improved (`1.049×–1.253×`, e.g. `1152³`: `1093.60 -> 872.86 µs`), while the `3/8` inactive `M < 512` shapes executed bit-identical Stage 1D `64×64_4×4` code (`0.996×–1.001×`, including `+0.23 µs [+0.04, +0.57]` thermal measurement offset on `448×256×1024`). Non-graph CUDA-event kernel-only `1024³`: `0.7495 -> 0.5769 ms`.
+- **Stage 1D-aware FP32 dispatcher & post-Stage-1E integrated audit (`Candidate B`, [`FP32_DISPATCHER_HOLDOUT.md`](docs/FP32_DISPATCHER_HOLDOUT.md), [`STAGE1E_DISPATCHER_AUDIT.md`](docs/STAGE1E_DISPATCHER_AUDIT.md)):** Replacing stale Phase 1 FP32 rules eliminated **`81.2%`** of empirical-oracle CUDA Graph regret on the Phase B Stage 1D holdout (`+22.05` -> `+4.14 µs` selected, `0/20` `Exp 9` active). A post-Stage-1E audit keeping Candidate B unchanged on a fresh `20`-shape disjoint suite (`benchmarks/results/stage1e-dispatcher-audit.json`) achieved **`18/20` (`90%`)** exact matches and **`+0.25%` (`+1.39 µs`)** CUDA Graph regret (`6/6` exact on `Exp 9` active shapes), while preserving conservative FP64 rules.
 
 ---
 
@@ -132,10 +136,10 @@ In an **independent 14-shape validation suite** (`384³`, `768³`, `512×768×38
 
 - **Where it performs well:**
   - **Elementwise fusion & C++20 dispatch:** Fusing elementwise chains cuts intermediate DRAM bandwidth and kernel launches cleanly (`3.66×` on the fused stage in `ncu`).
-  - **Small/medium FP32 custom GEMMs (`256³`, `512³`, deep-`K` `256×768×256`):** Vectorized `float4` transfers + 2-stage software pipelining yield consistent gains (`-6.9%` to `-47.6%` across tested shapes) over the non-pipelined baseline without sacrificing non-aligned/prime/unaligned-pointer safety.
+  - **Small, medium, and large aligned/rectangular FP32 custom GEMMs (`256³`, `512³`, `1024³`, `1152³`, `768×512×1024`):** Stage 1D pipelined `64×64_4×4` (`-6.9%` to `-47.6%` over frozen Phase 1 across 14 unseen shapes) combined with Stage 1E `128×64_8×8 + GROUP_M=4` on large deep-`K` grids (`1.22×–1.30×` over Stage 1D) without compromising non-aligned/prime/misaligned-pointer correctness.
 - **Where it does not perform as well (and why):**
-  - **Large matrices vs. `cuBLAS` (`1024×1024` FP32):** **`cuBLAS` beats Stage 1D in `100/100` CUDA Graph trials (`572.7 vs 735.6 µs`) and in Nsight Compute (`589.6 vs 759.8 µs`)**. With global latency hidden, our `4×4` thread tile remains limited by `LDS.128` instruction volume (`86.7%` memory throughput, `13.67M` shared wavefronts vs `5.28M` in `ampere_sgemm_128x64_nn`) and lower L2 reuse (`51.2%` vs `84.7%` L2 hit rate). DeepCore is **not faster than cuBLAS overall**.
-  - **Adaptive dispatcher (`auto`, frozen Phase 1):** Selects among DeepCore's three kernels calibrated against an **empirical oracle** (the fastest of `naive`, `tiled`, `tiled_reg`—not a theoretically optimal kernel). It avoids major regressions (`+24.4%` on FP64 if always `tiled_reg`; `+89%` on FP32 holdout if always `tiled`), yet misclassified `3/12` FP32 (`7.7%` aggregate regret) and `4/6` FP64 (`0.85%` regret) shapes on the frozen 18-shape holdout because tile utilization and medium-`K` boundaries vary with alignment ([`docs/PHASE1_FROZEN_BASELINE.md`](docs/PHASE1_FROZEN_BASELINE.md)).
+  - **Large non-power-of-two/unaligned FP32 grids & SM occupancy limits vs. `cuBLAS`:** While Stage 1E (`128×64_8×8 + GROUP_M=4`) substantially reduced `1024³` DRAM reads (`dram__bytes_read.sum`: `66.71 -> 19.58 Mbyte`, `-70.7%`) and improved L2 reuse (`lts__t_sector_hit_rate.pct`: `52.46% -> 80.12%`), closing the Stage 1D `1024³` warm-cache gap (`576.84` vs. `592.79 µs` CUDA Graph; `470.59` vs. `483.58 µs` NCU), `cuBLAS` still leads on non-power-of-two large primes/squares (`896³`: `432.9` vs. `402.4 µs`, `1280³`: `1172.8` vs. `1127.3 µs`, `1025×513×773`: `336.0` vs. `287.8 µs`), shallow-`K` workloads, and unaligned `(K & 3) || (N & 3)` shapes. Shifting out of DRAM saturation exposes Stage 1E's coupled occupancy ceiling (`159` `launch__registers_per_thread` -> `launch__occupancy_limit_registers = 3` AND `26.624` KB `launch__shared_mem_per_block` -> `launch__occupancy_limit_shared_mem = 3`, capping `sm__maximum_warps_per_active_cycle_pct` at `25%` vs. `33.3%` in `cuBLAS`) alongside `3.00` wavefronts per `smsp__sass_inst_executed_op_shared_ld.sum` (vs. `1.97` in `cuBLAS`). DeepCore is **not faster than cuBLAS generally**, and does not implement Tensor Cores (`WMMA`) or split-K.
+  - **Adaptive dispatcher (`auto`, Candidate B):** Calibrated against an empirical oracle (`min(naive, tiled, tiled_reg)`) on RTX 2050 ([`FP32_DISPATCHER_CALIBRATION.md`](docs/FP32_DISPATCHER_CALIBRATION.md), [`STAGE1E_DISPATCHER_AUDIT.md`](docs/STAGE1E_DISPATCHER_AUDIT.md)); misses remain near small transition boundaries (`22×224×320`: `+0.96 µs`), Python `resolve_matmul_mode` dispatch adds `~0.6–0.9 µs`/op overhead in non-graph CUDA events, and thresholds are not claimed portable to other GPU architectures.
   - **FP64 (`float64`) on consumer Ampere:** Hardware `1:64` DP throughput saturates ALU pipelines near `~0.11 TFLOP/s` (`~2.4 ms` at `512³`); `tiled_reg` stays unvectorized for FP64 and regresses on small/medium grids.
   - **Scope boundaries:** Static shapes, inference-only (no autograd/optimizers), rank-2 matmul, no convolution/attention, single GPU only.
 
@@ -161,7 +165,7 @@ uv run deepcore gemm-benchmark --shapes 128x128x128,256x256x256,512x512x512,1024
 uv run python scripts/profile_ncu.py --width 256 --batch 256 --warmup 1 --repeat 1
 ```
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/TESTING.md`](docs/TESTING.md), [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md), [`docs/PHASE1_FROZEN_BASELINE.md`](docs/PHASE1_FROZEN_BASELINE.md), and [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md).
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/TESTING.md`](docs/TESTING.md), [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md), [`docs/PHASE1_FROZEN_BASELINE.md`](docs/PHASE1_FROZEN_BASELINE.md), [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md), [`docs/DISPATCHER_REEVAL_STAGE1D.md`](docs/DISPATCHER_REEVAL_STAGE1D.md), [`docs/FP32_DISPATCHER_CALIBRATION.md`](docs/FP32_DISPATCHER_CALIBRATION.md), [`docs/FP32_DISPATCHER_CANDIDATE_FROZEN.md`](docs/FP32_DISPATCHER_CANDIDATE_FROZEN.md), [`docs/FP32_DISPATCHER_HOLDOUT.md`](docs/FP32_DISPATCHER_HOLDOUT.md), [`docs/STAGE1E_PROFILING.md`](docs/STAGE1E_PROFILING.md), [`docs/STAGE1E_EXPERIMENT_LOG.md`](docs/STAGE1E_EXPERIMENT_LOG.md), and [`docs/STAGE1E_DISPATCHER_AUDIT.md`](docs/STAGE1E_DISPATCHER_AUDIT.md).
 
 ## License
 

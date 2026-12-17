@@ -4,8 +4,8 @@ This document preserves the frozen Phase 1 implementation, hardware metadata, Ns
 
 ## 1. Frozen Code & Environment Identity
 
-- **Phase 1 Code Commit:** `228043777dfa80b7fcf42ea29e84a15a673d55ab54cd191bb0460dc9c312ee66`
-- **Freeze Tag:** `phase-1-dispatcher-frozen`
+- **Phase 1 Freeze Commit (`main`):** `bfb023b54347d36adb6a7bfb75b62674dfccaaee9ab3c0ee8fc40317555f8405` (`bfb023b`)
+- **Phase 1 Dispatcher Code Commit:** `228043777dfa80b7fcf42ea29e84a15a673d55ab54cd191bb0460dc9c312ee66` (`2280437`, same `cuda_codegen.py` blob SHA-256 as `bfb023b`; note `phase-1-dispatcher-frozen` is not present as a git tag ref in this clone)
 - **Frozen `src/deepcore/backends/cuda_codegen.py` SHA-256:** `4274293f115e68779aeffc82aee0b90b372ff4da8618136166e6e1f4e6628a16`
 - **Hardware:** `NVIDIA GeForce RTX 2050` (Compute Capability `8.6`, `16` SMs)
 - **Software Stack:** Windows 11 (`10.0.26300`), Driver `581.83` (`CUDA Driver API 13000`, `CUDA Runtime 12090` / `12.9`), `Python 3.14.4`, `CuPy 14.2.0`, `NumPy 2.5.5`

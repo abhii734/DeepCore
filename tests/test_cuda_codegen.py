@@ -103,29 +103,26 @@ def test_select_matmul_mode_and_auto_codegen():
         assert select_matmul_mode(64, 64, 0, dtype) == "naive"
         assert select_matmul_mode(512, 0, 512, dtype) == "naive"
 
-    # FP32 K=16 vs K=17 and min(M, N)=15, 16, 32, 33 boundaries.
-    assert select_matmul_mode(512, 16, 512, DType.FLOAT32) == "naive"
-    assert select_matmul_mode(64, 17, 64, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(512, 17, 512, DType.FLOAT32) == "tiled_reg"
+    # FP32 min(M, N) boundaries (15/16, 24/25, 32/33) and blk64 boundaries (2/3, 5/6).
     assert select_matmul_mode(15, 256, 256, DType.FLOAT32) == "naive"
     assert select_matmul_mode(256, 256, 15, DType.FLOAT32) == "naive"
-    assert select_matmul_mode(16, 256, 256, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(256, 256, 16, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(32, 256, 256, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(256, 256, 32, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(33, 256, 256, DType.FLOAT32) == "tiled_reg"
+    assert select_matmul_mode(16, 256, 384, DType.FLOAT32) == "tiled"  # blk64 = 6, min = 16
+    assert select_matmul_mode(24, 256, 384, DType.FLOAT32) == "tiled"  # blk64 = 6, min = 24
+    assert select_matmul_mode(25, 256, 320, DType.FLOAT32) == "tiled"  # blk64 = 5 < 6, min <= 32
+    assert select_matmul_mode(25, 256, 321, DType.FLOAT32) == "tiled_reg"  # blk64 = 6, min = 25
+    assert select_matmul_mode(32, 256, 256, DType.FLOAT32) == "tiled"  # blk64 = 4 < 6, min = 32
+    assert select_matmul_mode(256, 256, 32, DType.FLOAT32) == "tiled"  # blk64 = 4 < 6, min = 32
+    assert select_matmul_mode(33, 256, 256, DType.FLOAT32) == "tiled_reg"  # blk64 = 4, min = 33
     assert select_matmul_mode(513, 64, 33, DType.FLOAT32) == "tiled_reg"
 
-    # FP32 volume threshold (32**3) and blk64 / K=192 boundaries.
-    assert select_matmul_mode(32, 32, 32, DType.FLOAT32) == "naive"
-    assert select_matmul_mode(32, 33, 32, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(64, 512, 192, DType.FLOAT32) == "tiled"  # blk64 = 3
-    assert select_matmul_mode(128, 191, 128, DType.FLOAT32) == "tiled"  # blk64 = 4, k < 192
-    assert select_matmul_mode(128, 192, 128, DType.FLOAT32) == "tiled_reg"  # blk64 = 4, k == 192
-    assert select_matmul_mode(128, 191, 256, DType.FLOAT32) == "tiled"  # blk64 = 8, k < 192
-    assert select_matmul_mode(128, 192, 256, DType.FLOAT32) == "tiled_reg"  # blk64 = 8, k == 192
-    assert select_matmul_mode(192, 64, 192, DType.FLOAT32) == "tiled_reg"  # blk64 = 9, k < 192
-    assert select_matmul_mode(255, 127, 65, DType.FLOAT32) == "tiled"  # blk64 = 8, k < 192
+    # FP32 blk64=2 vs blk64=3 boundaries (shallow K now eligible on Stage 1D tiled_reg).
+    assert select_matmul_mode(32, 32, 32, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(64, 512, 128, DType.FLOAT32) == "tiled"  # blk64 = 2
+    assert select_matmul_mode(64, 512, 129, DType.FLOAT32) == "tiled_reg"  # blk64 = 3
+    assert select_matmul_mode(512, 16, 512, DType.FLOAT32) == "tiled_reg"  # blk64 = 64, k = 16
+    assert select_matmul_mode(64, 17, 64, DType.FLOAT32) == "tiled"  # blk64 = 1
+    assert select_matmul_mode(128, 128, 128, DType.FLOAT32) == "tiled_reg"  # blk64 = 4
+    assert select_matmul_mode(255, 127, 65, DType.FLOAT32) == "tiled_reg"  # blk64 = 8
     assert select_matmul_mode(512, 512, 512, DType.FLOAT32) == "tiled_reg"
 
     # FP64 boundaries: K=16/17, min(M,N)=15/16/32/33, blk64=63/64, K=511/512.
@@ -140,12 +137,26 @@ def test_select_matmul_mode_and_auto_codegen():
     assert select_matmul_mode(512, 512, 512, DType.FLOAT64) == "tiled_reg"
     assert select_matmul_mode(255, 127, 65, DType.FLOAT64) == "tiled"
 
+    from deepcore.backends.cuda_codegen import matmul_launch_dims
+
+    builder_small = GraphBuilder()
+    a_sm = builder_small.input("a", (256, 256), dtype=DType.FLOAT32)
+    b_sm = builder_small.input("b", (256, 256), dtype=DType.FLOAT32)
+    g_sm = builder_small.build(builder_small.matmul(a_sm, b_sm, name="c"))
+    src_sm = generate_cuda_source(g_sm, matmul_mode="auto")
+    assert "__align__(16) __shared__ float tile_a[2][16][68]" in src_sm
+    assert "__align__(16) __shared__ float tile_b[2][16][68]" in src_sm
+    assert "float acc[4][4]" in src_sm
+    assert "make_float4" in src_sm
+    assert matmul_launch_dims(g_sm, g_sm.node("c"), "auto") == ((4, 4), (16, 16))
+
     builder = GraphBuilder()
     a = builder.input("a", (512, 512), dtype=DType.FLOAT32)
     b = builder.input("b", (512, 512), dtype=DType.FLOAT32)
-    auto_src = generate_cuda_source(
-        builder.build(builder.matmul(a, b, name="c")), matmul_mode="auto"
-    )
-    assert "__align__(16) __shared__ float tile_a[2][16][68]" in auto_src
+    g_lg = builder.build(builder.matmul(a, b, name="c"))
+    auto_src = generate_cuda_source(g_lg, matmul_mode="auto")
+    assert "__align__(16) __shared__ float tile_a[2][16][132]" in auto_src
     assert "__align__(16) __shared__ float tile_b[2][16][68]" in auto_src
+    assert "float acc[8][8]" in auto_src
     assert "make_float4" in auto_src
+    assert matmul_launch_dims(g_lg, g_lg.node("c"), "auto") == ((8, 4), (8, 16))

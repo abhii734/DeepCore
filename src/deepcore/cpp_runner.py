@@ -15,12 +15,9 @@ from typing import Any
 import numpy as np
 
 from .backends.cuda_codegen import (
-    GEMM_REG_BM,
-    GEMM_REG_BN,
-    GEMM_TILE_SIZE,
     cuda_kernel_name,
     generate_cuda_source,
-    resolve_matmul_mode,
+    matmul_launch_dims,
 )
 from .evaluate import constant_array, normalize_numpy_inputs
 from .ir import Graph, Op
@@ -63,18 +60,11 @@ def _op_launch_spec(
     if node.op is Op.MATMUL:
         m, k = graph.node(node.inputs[0]).output_type.shape
         n = graph.node(node.inputs[1]).output_type.shape[1]
-        tile = GEMM_TILE_SIZE
-        resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
-        if resolved_mode == "tiled_reg":
-            grid_x = (n + GEMM_REG_BN - 1) // GEMM_REG_BN if m > 0 and n > 0 else 0
-            grid_y = (m + GEMM_REG_BM - 1) // GEMM_REG_BM if m > 0 and n > 0 else 0
-        else:
-            grid_x = (n + tile - 1) // tile if m > 0 and n > 0 else 0
-            grid_y = (m + tile - 1) // tile if m > 0 and n > 0 else 0
+        (grid_x, grid_y), (block_x, block_y) = matmul_launch_dims(graph, node, matmul_mode)
         scalars = [m, k, n]
         in_ids = list(node.inputs)
         return (
-            f"OP {node.id} gemm {kernel_name} {grid_x} {grid_y} {tile} {tile} "
+            f"OP {node.id} gemm {kernel_name} {grid_x} {grid_y} {block_x} {block_y} "
             f"{out_buf_id} {len(scalars)} {len(in_ids)} "
             f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
         )
