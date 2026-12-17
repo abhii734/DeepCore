@@ -592,14 +592,14 @@ def select_matmul_mode(m: int, k: int, n: int, dtype: DType) -> str:
         return "naive"
     block_count_reg = math.ceil(m / GEMM_REG_BM) * math.ceil(n / GEMM_REG_BN)
     if dtype is DType.FLOAT64:
-        if k <= 16 or min(m, n) < 16 or (m * k * n <= 128**3 and k <= 128):
+        if k <= 16 or min(m, n) < 16:
             return "naive"
         if block_count_reg >= 64 and min(m, n) > 32 and k >= 512:
             return "tiled_reg"
         return "tiled"
-    if k <= 16 or min(m, n) < 16 or (n <= 32 and k >= 64) or m * k * n <= 32**3:
+    if k <= 16 or min(m, n) < 16 or m * k * n <= 32**3:
         return "naive"
-    if min(m, n) > 32 and (block_count_reg >= 9 or (block_count_reg >= 4 and k >= 512)):
+    if min(m, n) > 32 and (block_count_reg >= 9 or (block_count_reg >= 4 and k >= 192)):
         return "tiled_reg"
     return "tiled"
 

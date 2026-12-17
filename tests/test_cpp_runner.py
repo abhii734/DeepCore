@@ -41,6 +41,60 @@ def test_export_execution_plan_emits_manifest_and_kernels(tmp_path):
     auto_plan = export_execution_plan(graph, inputs, auto_dir, matmul_mode="auto")
     assert "OP " in auto_plan.read_text(encoding="utf-8")
 
+    # Verify C++ runner plan export and generate_cuda_source resolve auto identically across modes.
+    from deepcore.backends.cuda_codegen import generate_cuda_source, resolve_matmul_mode
+
+    for m, k, n, expected_mode, expected_grid in (
+        (15, 256, 32, "naive", (2, 1)),
+        (32, 256, 32, "tiled", (2, 2)),
+        (128, 256, 256, "tiled_reg", (4, 2)),
+    ):
+        cb = GraphBuilder()
+        cx = cb.input("x", (m, k))
+        cw = cb.constant(np.ones((k, n), dtype=np.float32), name="w")
+        cg = cb.build(cb.matmul(cx, cw, name="mm"))
+        assert resolve_matmul_mode(cg, cg.node("mm"), "auto") == expected_mode
+        c_dir = tmp_path / f"consistency_{m}_{k}_{n}"
+        c_plan = export_execution_plan(
+            cg, {"x": np.ones((m, k), dtype=np.float32)}, c_dir, matmul_mode="auto"
+        )
+        assert (c_dir / "kernels.cu").read_text(encoding="utf-8") == generate_cuda_source(
+            cg, matmul_mode="auto"
+        )
+        mm_line = next(
+            line
+            for line in c_plan.read_text(encoding="utf-8").splitlines()
+            if line.startswith("OP ")
+        )
+        parts = mm_line.split()
+        assert (int(parts[4]), int(parts[5])) == expected_grid
+
+    # Verify C++ runner plan export and generate_cuda_source resolve auto identically across modes.
+    from deepcore.backends.cuda_codegen import generate_cuda_source, resolve_matmul_mode
+
+    for m, k, n, expected_mode, expected_grid in (
+        (15, 256, 32, "naive", (2, 1)),
+        (32, 256, 32, "tiled", (2, 2)),
+        (128, 256, 256, "tiled_reg", (4, 2)),
+    ):
+        cb = GraphBuilder()
+        cx = cb.input("x", (m, k))
+        cw = cb.constant(np.ones((k, n), dtype=np.float32), name="w")
+        cg = cb.build(cb.matmul(cx, cw, name="mm"))
+        assert resolve_matmul_mode(cg, cg.node("mm"), "auto") == expected_mode
+        c_dir = tmp_path / f"consistency_{m}_{k}_{n}"
+        c_plan = export_execution_plan(
+            cg, {"x": np.ones((m, k), dtype=np.float32)}, c_dir, matmul_mode="auto"
+        )
+        assert (c_dir / "kernels.cu").read_text(encoding="utf-8") == generate_cuda_source(
+            cg, matmul_mode="auto"
+        )
+        mm_line = next(
+            line for line in c_plan.read_text(encoding="utf-8").splitlines() if line.startswith("OP ")
+        )
+        parts = mm_line.split()
+        assert (int(parts[4]), int(parts[5])) == expected_grid
+
     with pytest.raises(ValueError, match="matmul_mode"):
         export_execution_plan(graph, inputs, tmp_path, matmul_mode="cublas")
 
@@ -157,3 +211,15 @@ def test_cpp_runner_executes_mlp_on_gpu_and_matches_numpy(tmp_path):
     assert result.cpp_cuda_events_median_ms >= 0.0
     for name in expected:
         np.testing.assert_allclose(result.outputs[name], expected[name], rtol=2e-5, atol=2e-5)
+
+    auto_graph, auto_inputs = build_mlp(width=256, batch=128, seed=11)
+    auto_opt = optimize_graph(auto_graph)
+    auto_expected = evaluate_graph(auto_graph, auto_inputs)
+    auto_result = run_cpp_plan(
+        auto_opt, auto_inputs, tmp_path / "auto_gpu", matmul_mode="auto", warmup=2, repeat=5
+    )
+    assert auto_result.ops_executed == 2
+    for name in auto_expected:
+        np.testing.assert_allclose(
+            auto_result.outputs[name], auto_expected[name], rtol=2e-4, atol=2e-5
+        )

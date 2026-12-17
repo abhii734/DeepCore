@@ -97,15 +97,48 @@ def test_codegen_emits_naive_and_tiled_gemm_kernels(matmul_graph):
 
 
 def test_select_matmul_mode_and_auto_codegen():
-    assert select_matmul_mode(512, 0, 512, DType.FLOAT32) == "naive"
-    assert select_matmul_mode(512, 512, 16, DType.FLOAT32) == "naive"
-    assert select_matmul_mode(128, 128, 128, DType.FLOAT32) == "tiled"
-    assert select_matmul_mode(255, 127, 65, DType.FLOAT32) == "tiled"
+    # Zero dimensions & K=0 always dispatch to naive in both dtypes.
+    for dtype in (DType.FLOAT32, DType.FLOAT64):
+        assert select_matmul_mode(0, 64, 64, dtype) == "naive"
+        assert select_matmul_mode(64, 64, 0, dtype) == "naive"
+        assert select_matmul_mode(512, 0, 512, dtype) == "naive"
+
+    # FP32 K=16 vs K=17 and min(M, N)=15, 16, 32, 33 boundaries.
+    assert select_matmul_mode(512, 16, 512, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(64, 17, 64, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(512, 17, 512, DType.FLOAT32) == "tiled_reg"
+    assert select_matmul_mode(15, 256, 256, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(256, 256, 15, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(16, 256, 256, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(256, 256, 16, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(32, 256, 256, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(256, 256, 32, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(33, 256, 256, DType.FLOAT32) == "tiled_reg"
+    assert select_matmul_mode(513, 64, 33, DType.FLOAT32) == "tiled_reg"
+
+    # FP32 volume threshold (32**3) and blk64 / K=192 boundaries.
+    assert select_matmul_mode(32, 32, 32, DType.FLOAT32) == "naive"
+    assert select_matmul_mode(32, 33, 32, DType.FLOAT32) == "tiled"
+    assert select_matmul_mode(64, 512, 192, DType.FLOAT32) == "tiled"  # blk64 = 3
+    assert select_matmul_mode(128, 191, 128, DType.FLOAT32) == "tiled"  # blk64 = 4, k < 192
+    assert select_matmul_mode(128, 192, 128, DType.FLOAT32) == "tiled_reg"  # blk64 = 4, k == 192
+    assert select_matmul_mode(128, 191, 256, DType.FLOAT32) == "tiled"  # blk64 = 8, k < 192
+    assert select_matmul_mode(128, 192, 256, DType.FLOAT32) == "tiled_reg"  # blk64 = 8, k == 192
+    assert select_matmul_mode(192, 64, 192, DType.FLOAT32) == "tiled_reg"  # blk64 = 9, k < 192
+    assert select_matmul_mode(255, 127, 65, DType.FLOAT32) == "tiled"  # blk64 = 8, k < 192
     assert select_matmul_mode(512, 512, 512, DType.FLOAT32) == "tiled_reg"
-    assert select_matmul_mode(128, 512, 256, DType.FLOAT32) == "tiled_reg"
-    assert select_matmul_mode(64, 64, 64, DType.FLOAT64) == "naive"
-    assert select_matmul_mode(255, 127, 65, DType.FLOAT64) == "tiled"
+
+    # FP64 boundaries: K=16/17, min(M,N)=15/16/32/33, blk64=63/64, K=511/512.
+    assert select_matmul_mode(512, 16, 512, DType.FLOAT64) == "naive"
+    assert select_matmul_mode(64, 17, 64, DType.FLOAT64) == "tiled"
+    assert select_matmul_mode(15, 256, 256, DType.FLOAT64) == "naive"
+    assert select_matmul_mode(16, 256, 256, DType.FLOAT64) == "tiled"
+    assert select_matmul_mode(32, 512, 4096, DType.FLOAT64) == "tiled"  # blk64 = 64, min = 32
+    assert select_matmul_mode(33, 512, 4096, DType.FLOAT64) == "tiled_reg"  # blk64 = 64, min = 33
+    assert select_matmul_mode(448, 512, 576, DType.FLOAT64) == "tiled"  # blk64 = 63
+    assert select_matmul_mode(512, 511, 512, DType.FLOAT64) == "tiled"  # blk64 = 64, k < 512
     assert select_matmul_mode(512, 512, 512, DType.FLOAT64) == "tiled_reg"
+    assert select_matmul_mode(255, 127, 65, DType.FLOAT64) == "tiled"
 
     builder = GraphBuilder()
     a = builder.input("a", (512, 512), dtype=DType.FLOAT32)
