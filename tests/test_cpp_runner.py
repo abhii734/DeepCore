@@ -82,6 +82,21 @@ def test_export_execution_plan_emits_manifest_and_kernels(tmp_path):
         export_execution_plan(rg, {"x": np.zeros((2, 3), dtype=np.float32)}, tmp_path)
 
 
+def test_build_cpp_runner_missing_source_gives_clear_error(monkeypatch, tmp_path):
+    import subprocess
+
+    import deepcore.cpp_runner as cpp_module
+
+    def _unexpected(*_args, **_kwargs):
+        raise AssertionError("Compiler lookup/invocation must not run when C++ source is missing")
+
+    monkeypatch.setattr(cpp_module, "_CPP_SOURCE", tmp_path / "missing" / "deepcore_runner.cpp")
+    monkeypatch.setattr(cpp_module, "find_cxx_compiler", _unexpected)
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    with pytest.raises(RuntimeError, match="source checkout or editable installation"):
+        cpp_module.build_cpp_runner(build_dir=tmp_path / "build")
+
+
 def test_cpp_runner_build_and_run_with_mocked_subprocess(monkeypatch, tmp_path):
     import subprocess
 

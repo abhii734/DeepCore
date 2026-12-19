@@ -420,6 +420,11 @@ def find_nvrtc_library() -> Path | None:
 def build_cpp_runner(build_dir: str | os.PathLike[str] = _DEFAULT_BUILD_DIR) -> Path:
     """Compile cpp/deepcore_runner.cpp with C++20 optimization enabled."""
 
+    if not _CPP_SOURCE.is_file():
+        raise RuntimeError(
+            "deepcore_runner.cpp was not found; deepcore cpp-run requires a source checkout "
+            "or editable installation."
+        )
     compiler = find_cxx_compiler()
     if compiler is None:
         raise RuntimeError("No C++20 compiler (g++, clang++, or cl) was found on PATH.")
