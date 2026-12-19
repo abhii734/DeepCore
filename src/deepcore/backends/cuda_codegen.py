@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import math
-import struct
 
 from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
+from .attention_registry import (
+    AttentionKernelConfig,
+    DeviceProfile,
+    dispatch_attention,
+    get_production_attention_config,
+)
 
 
 def cuda_kernel_name(node_id: str) -> str:
@@ -354,13 +359,8 @@ def _emit_sum_kernel(graph: Graph, node: Node) -> list[str]:
 def attention_kernel_config(d: int) -> tuple[int, int, int, bool]:
     """Return calibrated (Br, Bc, num_warps, use_xor_swizzle) for RTX 2050 Stage 1F attention."""
 
-    if d == 32:
-        return (32, 64, 4, False)
-    if d == 64:
-        return (64, 64, 8, True)
-    if d == 128:
-        return (32, 32, 8, True)
-    raise ValueError(f"CUDA attention supports head dimension d in {{32, 64, 128}}, got {d}")
+    cfg = get_production_attention_config("fp32", "float32", d)
+    return (cfg.br, cfg.bc, cfg.num_warps, cfg.use_xor_swizzle)
 
 
 def attention_precision(graph: Graph, node: Node) -> str:
@@ -380,46 +380,24 @@ def attention_precision(graph: Graph, node: Node) -> str:
     return precision
 
 
-def attention_tc_kernel_config(d: int, precision: str) -> tuple[int, int, int, bool]:
+def attention_tc_kernel_config(
+    d: int, precision: str, *, io_dtype: str = "float32"
+) -> tuple[int, int, int, bool]:
     """Return frozen Stage 1G (Br, Bc, num_warps, separate_kv) for Tensor Core attention on RTX 2050."""
 
-    if d not in {32, 64, 128}:
-        raise ValueError(f"CUDA attention supports head dimension d in {{32, 64, 128}}, got {d}")
-    if precision == "tf32":
-        if d == 32:
-            return (64, 64, 4, False)
-        return (64, 16, 4, False)
-    if precision == "fp16":
-        if d == 32:
-            return (64, 64, 4, True)
-        if d == 64:
-            return (64, 64, 4, False)
-        return (64, 16, 4, False)
-    raise ValueError(f"Expected Tensor Core precision 'tf32' or 'fp16', got {precision!r}")
+    if precision not in {"tf32", "fp16"}:
+        raise ValueError(f"Expected Tensor Core precision 'tf32' or 'fp16', got {precision!r}")
+    cfg = get_production_attention_config(precision, io_dtype, d)
+    return (cfg.br, cfg.bc, cfg.num_warps, cfg.separate_kv)
 
 
 def attention_launch_params(
-    graph: Graph, node: Node
+    graph: Graph, node: Node, *, device_profile: DeviceProfile | None = None
 ) -> tuple[tuple[int, int], tuple[int, int], int, int, int, int]:
     """Return ((grid_x, grid_y), (block_x, 1), bh, sq, sk, scale_bits) for an ATTENTION node."""
 
-    q_type = graph.node(node.inputs[0]).output_type
-    k_type = graph.node(node.inputs[1]).output_type
-    b, h, sq, d = q_type.shape
-    sk = k_type.shape[2]
-    precision = attention_precision(graph, node)
-    if precision == "fp32":
-        br, _bc, num_warps, _swz = attention_kernel_config(d)
-    else:
-        br, _bc, num_warps, _sep = attention_tc_kernel_config(d, precision)
-    scale_attr = node.attrs.get("scale")
-    scale_float = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
-    scale_bits = struct.unpack("<i", struct.pack("<f", scale_float))[0]
-    bh = b * h
-    if bh == 0 or sq == 0:
-        return ((0, 0), (num_warps * 32, 1), bh, sq, sk, scale_bits)
-    grid_x = (sq + br - 1) // br
-    return ((grid_x, bh), (num_warps * 32, 1), bh, sq, sk, scale_bits)
+    res = dispatch_attention(graph, node, device_profile=device_profile)
+    return (res.grid, res.block, res.bh, res.sq, res.sk, res.scale_bits)
 
 
 def _emit_attention_helpers() -> list[str]:
@@ -472,8 +450,22 @@ def _emit_attention_tc_helpers() -> list[str]:
     ]
 
 
-def _emit_attention_tf32_kernel(kernel_name: str, d: int, *, causal: bool) -> list[str]:
-    br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "tf32")
+def _emit_attention_tf32_kernel(
+    kernel_name: str,
+    d: int,
+    *,
+    causal: bool,
+    config: AttentionKernelConfig | None = None,
+) -> list[str]:
+    if config is None:
+        br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "tf32", io_dtype="float32")
+    else:
+        br, bc, num_warps, separate_kv = (
+            config.br,
+            config.bc,
+            config.num_warps,
+            config.separate_kv,
+        )
     threads = num_warps * 32
     d_pad = d + 4
     n_k_tiles = bc // 8
@@ -750,9 +742,23 @@ def _emit_attention_tf32_kernel(kernel_name: str, d: int, *, causal: bool) -> li
 
 
 def _emit_attention_fp16_kernel(
-    kernel_name: str, d: int, *, causal: bool, fp16_io: bool
+    kernel_name: str,
+    d: int,
+    *,
+    causal: bool,
+    fp16_io: bool,
+    config: AttentionKernelConfig | None = None,
 ) -> list[str]:
-    br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "fp16")
+    if config is None:
+        io_dt = "float16" if fp16_io else "float32"
+        br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "fp16", io_dtype=io_dt)
+    else:
+        br, bc, num_warps, separate_kv = (
+            config.br,
+            config.bc,
+            config.num_warps,
+            config.separate_kv,
+        )
     threads = num_warps * 32
     d_pad = d + 8
     d_u32_stride = d_pad // 2
@@ -1099,21 +1105,24 @@ def _emit_attention_fp16_kernel(
     return lines
 
 
-def _emit_attention_kernel(graph: Graph, node: Node) -> list[str]:
-    q_type = graph.node(node.inputs[0]).output_type
-    precision = attention_precision(graph, node)
-    _b, _h, _sq, d = q_type.shape
-    causal = bool(node.attrs.get("causal", False))
-    if precision == "tf32":
-        return _emit_attention_tf32_kernel(cuda_kernel_name(node.id), d, causal=causal)
-    if precision == "fp16":
+def _emit_attention_kernel(
+    graph: Graph, node: Node, *, device_profile: DeviceProfile | None = None
+) -> list[str]:
+    res = dispatch_attention(graph, node, device_profile=device_profile)
+    cfg = res.config
+    d = cfg.head_dim
+    causal = res.causal
+    if res.precision == "tf32":
+        return _emit_attention_tf32_kernel(cuda_kernel_name(node.id), d, causal=causal, config=cfg)
+    if res.precision == "fp16":
         return _emit_attention_fp16_kernel(
             cuda_kernel_name(node.id),
             d,
             causal=causal,
-            fp16_io=(q_type.dtype is DType.FLOAT16),
+            fp16_io=(res.io_dtype == "float16"),
+            config=cfg,
         )
-    br, bc, num_warps, use_swizzle = attention_kernel_config(d)
+    br, bc, num_warps, use_swizzle = (cfg.br, cfg.bc, cfg.num_warps, cfg.use_xor_swizzle)
     rows_per_warp = br // num_warps
     d_per_lane = d // 32
     threads = num_warps * 32
@@ -1993,7 +2002,12 @@ def matmul_launch_dims(
     return (((n + tile - 1) // tile, (m + tile - 1) // tile), (tile, tile))
 
 
-def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
+def generate_cuda_source(
+    graph: Graph,
+    *,
+    matmul_mode: str = "cublas",
+    device_profile: DeviceProfile | None = None,
+) -> str:
     """Generate CUDA C++ kernels for fused elementwise, reduction, and optional GEMM ops."""
 
     if matmul_mode not in {"cublas", "naive", "tiled", "tiled_reg", "auto"}:
@@ -2035,7 +2049,7 @@ def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
         elif node.op is Op.SUM:
             lines.extend(_emit_sum_kernel(graph, node))
         elif node.op is Op.ATTENTION:
-            lines.extend(_emit_attention_kernel(graph, node))
+            lines.extend(_emit_attention_kernel(graph, node, device_profile=device_profile))
         elif node.op is Op.MATMUL:
             resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
             if resolved_mode == "naive":

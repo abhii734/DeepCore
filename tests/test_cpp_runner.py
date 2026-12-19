@@ -271,3 +271,251 @@ def test_cpp_runner_executes_fused_attention_on_gpu(tmp_path):
             rtol=3e-3,
             atol=3e-3,
         )
+
+        # Verify META line matches Python CudaBackend dispatch verbatim and rejects invalid META.
+        from deepcore.backends.attention_registry import DeviceProfile, dispatch_attention
+
+        plan_text = (tmp_path / "attn_tc_fp16io" / "plan.dplan").read_text(encoding="utf-8")
+        expected_dispatch = dispatch_attention(
+            g_h16, g_h16.node("attn"), device_profile=DeviceProfile.from_cupy_device()
+        )
+        expected_meta = (
+            f"META attn {expected_dispatch.config_id} fp16 float16 "
+            f"{expected_dispatch.config.static_smem_bytes} "
+            f"{expected_dispatch.config.dynamic_smem_bytes} "
+            f"{expected_dispatch.config.min_compute_capability} "
+            f"{expected_dispatch.config.target_arch}"
+        )
+        assert expected_meta in plan_text.splitlines()
+
+
+def test_cpp_plan_export_shares_attention_dispatcher_and_guards(tmp_path):
+    from deepcore import DType
+    from deepcore.backends.attention_registry import CUDA_MAX_GRID_Y, DeviceProfile
+    from deepcore.cpp_runner import export_execution_plan
+
+    sm75 = DeviceProfile(arch_name="sm_75", compute_capability=75, max_optin_smem_per_block=65_536)
+    sm86 = DeviceProfile(arch_name="sm_86", compute_capability=86, max_optin_smem_per_block=101_376)
+
+    # Pre-Ampere allows FP32 SIMT export while rejecting TF32/FP16 mma.sync export.
+    gb_fp32 = GraphBuilder()
+    g_fp32 = gb_fp32.build(
+        gb_fp32.attention(
+            gb_fp32.input("q", (1, 2, 16, 64)),
+            gb_fp32.input("k", (1, 2, 16, 64)),
+            gb_fp32.input("v", (1, 2, 16, 64)),
+            name="attn",
+        )
+    )
+    in_zero = {
+        "q": np.zeros((1, 2, 16, 64), dtype=np.float32),
+        "k": np.zeros((1, 2, 16, 64), dtype=np.float32),
+        "v": np.zeros((1, 2, 16, 64), dtype=np.float32),
+    }
+    plan_path = export_execution_plan(g_fp32, in_zero, tmp_path / "sm75_fp32", device_profile=sm75)
+    assert "META attn fp32_simt_d64_br64_bc64_w8_ovl_swz fp32 float32 34816 0 0 sm_86" in (
+        plan_path.read_text(encoding="utf-8").splitlines()
+    )
+
+    gb_tf32 = GraphBuilder()
+    g_tf32 = gb_tf32.build(
+        gb_tf32.attention(
+            gb_tf32.input("q", (1, 2, 16, 128)),
+            gb_tf32.input("k", (1, 2, 16, 128)),
+            gb_tf32.input("v", (1, 2, 16, 128)),
+            precision="tf32",
+            name="attn",
+        )
+    )
+    in_128 = {
+        "q": np.zeros((1, 2, 16, 128), dtype=np.float32),
+        "k": np.zeros((1, 2, 16, 128), dtype=np.float32),
+        "v": np.zeros((1, 2, 16, 128), dtype=np.float32),
+    }
+    with pytest.raises(RuntimeError, match=r"Compute Capability >= 8\.0"):
+        export_execution_plan(g_tf32, in_128, tmp_path / "sm75_tf32", device_profile=sm75)
+
+    # Matching grid_y <= 65535 and unsupported d/dtype checks in C++ plan exporter.
+    gb_grid = GraphBuilder()
+    g_grid = gb_grid.build(
+        gb_grid.attention(
+            gb_grid.input("q", (1, CUDA_MAX_GRID_Y + 1, 1, 32)),
+            gb_grid.input("k", (1, CUDA_MAX_GRID_Y + 1, 1, 32)),
+            gb_grid.input("v", (1, CUDA_MAX_GRID_Y + 1, 1, 32)),
+            name="attn",
+        )
+    )
+    with pytest.raises(ValueError, match="grid_y"):
+        export_execution_plan(
+            g_grid,
+            {
+                "q": np.zeros((1, CUDA_MAX_GRID_Y + 1, 1, 32), dtype=np.float32),
+                "k": np.zeros((1, CUDA_MAX_GRID_Y + 1, 1, 32), dtype=np.float32),
+                "v": np.zeros((1, CUDA_MAX_GRID_Y + 1, 1, 32), dtype=np.float32),
+            },
+            tmp_path / "bad_grid",
+            device_profile=sm86,
+        )
+
+    gb_fp64 = GraphBuilder()
+    g_fp64 = gb_fp64.build(
+        gb_fp64.attention(
+            gb_fp64.input("q", (1, 1, 8, 32), dtype=DType.FLOAT64),
+            gb_fp64.input("k", (1, 1, 8, 32), dtype=DType.FLOAT64),
+            gb_fp64.input("v", (1, 1, 8, 32), dtype=DType.FLOAT64),
+            name="attn",
+        )
+    )
+    with pytest.raises(NotImplementedError, match="float32/float16"):
+        export_execution_plan(
+            g_fp64,
+            {
+                "q": np.zeros((1, 1, 8, 32), dtype=np.float64),
+                "k": np.zeros((1, 1, 8, 32), dtype=np.float64),
+                "v": np.zeros((1, 1, 8, 32), dtype=np.float64),
+            },
+            tmp_path / "bad_dt",
+            device_profile=sm86,
+        )
+
+
+@pytest.mark.cuda
+def test_cpp_runner_executable_rejects_tampered_meta_and_limits(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
+    if find_cxx_compiler() is None or find_nvrtc_library() is None:
+        pytest.skip("C++20 compiler or NVRTC shared library unavailable")
+
+    import subprocess
+
+    from deepcore.cpp_runner import build_cpp_runner, export_execution_plan
+
+    exe = build_cpp_runner()
+    nvrtc = find_nvrtc_library()
+    assert nvrtc is not None
+
+    gb = GraphBuilder()
+    q = gb.input("q", (1, 2, 16, 64))
+    k = gb.input("k", (1, 2, 16, 64))
+    v = gb.input("v", (1, 2, 16, 64))
+    g = gb.build(gb.attention(q, k, v, name="attn"))
+    inputs = {
+        "q": np.zeros((1, 2, 16, 64), dtype=np.float32),
+        "k": np.zeros((1, 2, 16, 64), dtype=np.float32),
+        "v": np.zeros((1, 2, 16, 64), dtype=np.float32),
+    }
+    base_plan_path = export_execution_plan(g, inputs, tmp_path / "base")
+    base_lines = base_plan_path.read_text(encoding="utf-8").splitlines()
+    meta_idx = next(i for i, ln in enumerate(base_lines) if ln.startswith("META attn "))
+    op_idx = next(i for i, ln in enumerate(base_lines) if ln.startswith("OP attn "))
+    buf_idx = next(i for i, ln in enumerate(base_lines) if ln.startswith("BUFFER "))
+
+    cases: list[tuple[str, list[str], str]] = []
+
+    def with_meta(new_meta: str, name: str, expect: str) -> None:
+        lines = list(base_lines)
+        lines[meta_idx] = new_meta
+        cases.append((name, lines, expect))
+
+    # 1. Unsupported min_cc (higher than RTX 2050 CC 86)
+    with_meta(
+        "META attn fp32_simt_d64_br64_bc64_w8_ovl_swz fp32 float32 34816 0 99 sm_99",
+        "unsupported_min_cc",
+        "requires CC >= 99",
+    )
+    # 2. Nonzero dynamic shared memory
+    with_meta(
+        "META attn fp32_simt_d128_br64_bc64_w8_ovl_dynsmem_exp fp32 float32 0 67584 0 sm_86",
+        "nonzero_dyn_smem",
+        "dynamic SMEM",
+    )
+    # 3. Static shared memory above device 49,152 B limit
+    with_meta(
+        "META attn fp32_simt_d64_br64_bc64_w8_ovl_swz fp32 float32 65536 0 0 sm_86",
+        "static_smem_over_limit",
+        "exceeding device limit",
+    )
+    # 4. Invalid config_id
+    with_meta(
+        "META attn bad;id fp32 float32 34816 0 0 sm_86",
+        "invalid_config_id",
+        "Invalid configuration identifier",
+    )
+    # 5. Invalid precision / io_dtype combinations & spoofed min_cc=0 on TC
+    with_meta(
+        "META attn bad_prec_dt fp32 float16 34816 0 0 sm_86",
+        "fp32_with_float16",
+        "Invalid precision/io_dtype",
+    )
+    with_meta(
+        "META attn bad_tf32_dt tf32 float16 34816 0 80 sm_86",
+        "tf32_with_float16",
+        "Invalid precision/io_dtype",
+    )
+    with_meta(
+        "META attn bad_prec bf16 float32 34816 0 80 sm_86",
+        "bad_precision",
+        "Unsupported precision",
+    )
+    with_meta(
+        "META attn spoof_tc tf32 float32 21760 0 0 sm_86",
+        "spoof_tc_min_cc",
+        "requires min_cc >= 80",
+    )
+    # 6. Malformed, trailing-junk, duplicate, and orphan META records
+    with_meta("META attn only_two_fields", "malformed_meta", "Malformed META")
+    with_meta(
+        "META attn fp32_simt_d64_br64_bc64_w8_ovl_swz fp32 float32 34816 0 0 sm_86 EXTRA",
+        "trailing_junk_meta",
+        "Unexpected trailing token",
+    )
+    dup_lines = list(base_lines)
+    dup_lines.insert(meta_idx + 1, base_lines[meta_idx])
+    cases.append(("duplicate_meta", dup_lines, "Duplicate META"))
+    orphan_lines = list(base_lines)
+    orphan_lines.append("META ghost cfg fp32 float32 0 0 0 sm_86")
+    cases.append(("orphan_meta", orphan_lines, "Orphan META"))
+
+    # 7. Grid dimension violations (direct & uint32 wraparound & block limit)
+    for tag, gx, gy, bx, expect in [
+        ("grid_y_over", 1, 65536, 256, "out-of-range OP"),
+        ("grid_y_wrap", 1, 4294967296, 256, "out-of-range OP"),
+        ("block_x_over", 1, 2, 2048, "out-of-range OP"),
+    ]:
+        gl = list(base_lines)
+        parts = gl[op_idx].split()
+        parts[4], parts[5], parts[6] = str(gx), str(gy), str(bx)
+        gl[op_idx] = " ".join(parts)
+        cases.append((tag, gl, expect))
+
+    # 8. int32.max element-count violations (bh*sq overflow and oversized BUFFER)
+    ov_idx_lines = list(base_lines)
+    parts = ov_idx_lines[op_idx].split()
+    parts[5] = "50000"  # grid_y = bh = 50000
+    parts[11] = "50000"  # scalar bh = 50000
+    parts[12] = "50000"  # scalar sq = 50000 -> bh*sq = 2.5e9 > INT32_MAX
+    ov_idx_lines[op_idx] = " ".join(parts)
+    cases.append(("int32_bh_sq_overflow", ov_idx_lines, "int32.max"))
+
+    ov_buf_lines = list(base_lines)
+    bparts = ov_buf_lines[buf_idx].split()
+    bparts[2] = str((2_147_483_647 + 16) * 4)  # > int32.max float32 elements
+    ov_buf_lines[buf_idx] = " ".join(bparts)
+    cases.append(("int32_buffer_overflow", ov_buf_lines, "int32.max"))
+
+    for name, lines, expected_substr in cases:
+        p = tmp_path / f"tampered_{name}.dplan"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        proc = subprocess.run(
+            [str(exe), str(p), "--nvrtc", str(nvrtc), "--warmup", "0", "--repeat", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Expected failure for tampered plan {name}, got 0"
+        combined = proc.stdout + "\n" + proc.stderr
+        assert expected_substr in combined, f"[{name}] expected {expected_substr!r} in:\n{combined}"

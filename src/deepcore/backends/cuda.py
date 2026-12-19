@@ -11,9 +11,9 @@ import numpy as np
 
 from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
+from .attention_registry import AttentionDispatchResult, DeviceProfile, dispatch_attention
 from .cuda_codegen import (
     CUSTOM_KERNEL_OPS,
-    attention_launch_params,
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
@@ -44,8 +44,17 @@ class CudaBackend:
         self.cp = _load_cupy()
         self.graph = graph
         self.matmul_mode = matmul_mode
+        self.device_profile: DeviceProfile = DeviceProfile.from_cupy_device()
         self.memory_plan: MemoryPlan = plan_memory(graph)
-        self.source = generate_cuda_source(graph, matmul_mode=matmul_mode)
+        # Dispatch and cache every ATTENTION node once against the live device profile.
+        self.attention_dispatches: dict[str, AttentionDispatchResult] = {
+            node.id: dispatch_attention(graph, node, device_profile=self.device_profile)
+            for node in graph.nodes
+            if node.op is Op.ATTENTION
+        }
+        self.source = generate_cuda_source(
+            graph, matmul_mode=matmul_mode, device_profile=self.device_profile
+        )
         self._constants: dict[str, Any] = {}
         self._kernels: dict[str, Any] = {}
         for node in graph.nodes:
@@ -58,13 +67,6 @@ class CudaBackend:
         if matmul_mode != "cublas":
             custom_ops.add(Op.MATMUL)
         if any(node.op in custom_ops for node in graph.nodes):
-            if "mma.sync." in self.source:
-                cc = int(self.cp.cuda.Device().compute_capability)
-                if cc < 80:
-                    raise RuntimeError(
-                        "CUDA Tensor Core attention ('tf32'/'fp16') requires Compute Capability >= 8.0, "
-                        f"got sm_{cc}"
-                    )
             self._module = self.cp.RawModule(code=self.source, options=("--std=c++11",))
             self._kernels = {
                 node.id: self._module.get_function(cuda_kernel_name(node.id))
@@ -170,18 +172,25 @@ class CudaBackend:
             for tensor_name, arr in (("q", q), ("k", k), ("v", v)):
                 if not arr.flags.c_contiguous:
                     raise ValueError(f"CUDA attention requires C-contiguous {tensor_name} tensor")
-            if max(q.size, k.size, v.size, out.size) > np.iinfo(np.int32).max:
-                raise OverflowError("Generated CUDA attention kernels require < 2^31 elements")
-            grid, block, bh, sq, sk, scale_bits = attention_launch_params(self.graph, node)
-            if grid[0] == 0 or grid[1] == 0:
+            dispatch = self.attention_dispatches[node.id]
+            if dispatch.grid[0] == 0 or dispatch.grid[1] == 0:
                 return out
-            if sk == 0:
+            if dispatch.sk == 0:
                 out.fill(0)
                 return out
             self._kernels[node.id](
-                grid,
-                block,
-                (q, k, v, out, np.int32(bh), np.int32(sq), np.int32(sk), np.int32(scale_bits)),
+                dispatch.grid,
+                dispatch.block,
+                (
+                    q,
+                    k,
+                    v,
+                    out,
+                    np.int32(dispatch.bh),
+                    np.int32(dispatch.sq),
+                    np.int32(dispatch.sk),
+                    np.int32(dispatch.scale_bits),
+                ),
             )
             return out
         operands = [values[input_id] for input_id in node.inputs]

@@ -14,8 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from .backends.attention_registry import AttentionDispatchResult, DeviceProfile, dispatch_attention
 from .backends.cuda_codegen import (
-    attention_launch_params,
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
@@ -45,6 +45,7 @@ def _op_launch_spec(
     memory_plan: MemoryPlan,
     *,
     matmul_mode: str = "tiled",
+    attention_dispatch: AttentionDispatchResult | None = None,
 ) -> str:
     out_buf_id = memory_plan.assignments[node.id].buffer_id
     kernel_name = cuda_kernel_name(node.id)
@@ -108,13 +109,20 @@ def _op_launch_spec(
             f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
         )
     if node.op is Op.ATTENTION:
-        (grid_x, grid_y), (block_x, block_y), bh, sq, sk, scale_bits = attention_launch_params(
-            graph, node
-        )
-        scalars = [bh, sq, sk, scale_bits]
+        res = dispatch_attention(graph, node) if attention_dispatch is None else attention_dispatch
+        grid_x, grid_y = res.grid
+        block_x, block_y = res.block
+        scalars = [res.bh, res.sq, res.sk, res.scale_bits]
         in_ids = list(node.inputs)
+        cfg = res.config
+        meta_line = (
+            f"META {node.id} {cfg.config_id} {res.precision} {res.io_dtype} "
+            f"{cfg.static_smem_bytes} {cfg.dynamic_smem_bytes} {cfg.min_compute_capability} "
+            f"{cfg.target_arch}\n"
+        )
         return (
-            f"OP {node.id} attention {kernel_name} {grid_x} {grid_y} {block_x} {block_y} "
+            meta_line
+            + f"OP {node.id} attention {kernel_name} {grid_x} {grid_y} {block_x} {block_y} "
             f"{out_buf_id} {len(scalars)} {len(in_ids)} "
             f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
         )
@@ -130,6 +138,7 @@ def export_execution_plan(
     destination: str | os.PathLike[str],
     *,
     matmul_mode: str = "tiled",
+    device_profile: DeviceProfile | None = None,
 ) -> Path:
     """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
 
@@ -139,9 +148,17 @@ def export_execution_plan(
     dest.mkdir(parents=True, exist_ok=True)
     normalized = normalize_numpy_inputs(graph, inputs)
     memory_plan = plan_memory(graph)
+    attention_dispatches = {
+        node.id: dispatch_attention(graph, node, device_profile=device_profile)
+        for node in graph.nodes
+        if node.op is Op.ATTENTION
+    }
 
     cu_path = dest / "kernels.cu"
-    cu_path.write_text(generate_cuda_source(graph, matmul_mode=matmul_mode), encoding="utf-8")
+    cu_path.write_text(
+        generate_cuda_source(graph, matmul_mode=matmul_mode, device_profile=device_profile),
+        encoding="utf-8",
+    )
 
     lines = [f"CUDA_SOURCE {cu_path.resolve()}"]
 
@@ -166,7 +183,15 @@ def export_execution_plan(
     for node in graph.nodes:
         if node.op in {Op.INPUT, Op.CONSTANT}:
             continue
-        lines.append(_op_launch_spec(graph, node, memory_plan, matmul_mode=matmul_mode))
+        lines.append(
+            _op_launch_spec(
+                graph,
+                node,
+                memory_plan,
+                matmul_mode=matmul_mode,
+                attention_dispatch=attention_dispatches.get(node.id),
+            )
+        )
 
     for out_name in graph.outputs:
         alloc = memory_plan.assignments[out_name]

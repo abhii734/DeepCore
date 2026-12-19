@@ -253,6 +253,17 @@ struct OpSpec {
   std::vector<std::string> input_ids;
 };
 
+struct OpMetaSpec {
+  std::string node_id;
+  std::string config_id;
+  std::string precision;
+  std::string io_dtype;
+  int static_smem_bytes = 0;
+  int dynamic_smem_bytes = 0;
+  int min_cc = 0;
+  std::string target_arch;
+};
+
 struct OutputSpec {
   std::string name;
   int buf_id;
@@ -265,9 +276,162 @@ struct Plan {
   std::vector<BufferSpec> buffers;
   std::vector<TensorBlobSpec> constants;
   std::vector<TensorBlobSpec> inputs;
+  std::unordered_map<std::string, OpMetaSpec> op_meta;
   std::vector<OpSpec> ops;
   std::vector<OutputSpec> outputs;
 };
+
+bool is_valid_identifier(const std::string& s) {
+  if (s.empty() || s.size() > 128) return false;
+  for (char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+void validate_plan_structure(const Plan& plan) {
+  std::unordered_map<std::string, std::size_t> value_nbytes;
+  for (const auto& c : plan.constants) {
+    value_nbytes[c.name] = c.nbytes;
+  }
+  for (const auto& inp : plan.inputs) {
+    value_nbytes[inp.name] = inp.nbytes;
+  }
+  std::unordered_map<int, std::size_t> buf_nbytes;
+  for (const auto& b : plan.buffers) {
+    buf_nbytes[b.id] = b.nbytes;
+  }
+
+  std::unordered_map<std::string, const OpSpec*> ops_by_id;
+  for (const auto& op : plan.ops) {
+    if (ops_by_id.count(op.node_id)) {
+      throw std::runtime_error("Duplicate OP record for node '" + op.node_id + "'");
+    }
+    ops_by_id[op.node_id] = &op;
+    if (buf_nbytes.count(op.out_buf_id) == 0) {
+      throw std::runtime_error(
+          "OP '" + op.node_id + "' references unknown output buffer " +
+          std::to_string(op.out_buf_id));
+    }
+    if (op.grid_x > 2147483647u) {
+      throw std::runtime_error(
+          "Op '" + op.node_id + "' grid_x (" + std::to_string(op.grid_x) +
+          ") exceeds CUDA limit 2147483647");
+    }
+    if (op.grid_y > 65535u) {
+      throw std::runtime_error(
+          "Op '" + op.node_id + "' grid_y (" + std::to_string(op.grid_y) +
+          ") exceeds CUDA limit 65535");
+    }
+    if (op.block_x == 0 || op.block_y == 0 || op.block_x > 1024u || op.block_y > 1024u ||
+        static_cast<std::uint64_t>(op.block_x) * op.block_y > 1024ull) {
+      throw std::runtime_error(
+          "Op '" + op.node_id + "' block dimensions (" + std::to_string(op.block_x) + "x" +
+          std::to_string(op.block_y) + ") violate CUDA thread limits");
+    }
+    value_nbytes[op.node_id] = buf_nbytes.at(op.out_buf_id);
+  }
+
+  for (const auto& kv : plan.op_meta) {
+    const OpMetaSpec& m = kv.second;
+    if (ops_by_id.count(m.node_id) == 0) {
+      throw std::runtime_error("Orphan META record references unknown OP '" + m.node_id + "'");
+    }
+    if (!is_valid_identifier(m.config_id)) {
+      throw std::runtime_error("Invalid configuration identifier in META: '" + m.config_id + "'");
+    }
+    if (m.precision != "fp32" && m.precision != "tf32" && m.precision != "fp16") {
+      throw std::runtime_error(
+          "Unsupported precision '" + m.precision + "' in META for '" + m.node_id + "'");
+    }
+    if (m.io_dtype != "float32" && m.io_dtype != "float16") {
+      throw std::runtime_error(
+          "Unsupported io_dtype '" + m.io_dtype + "' in META for '" + m.node_id + "'");
+    }
+    if (m.io_dtype == "float16" && m.precision != "fp16") {
+      throw std::runtime_error(
+          "Invalid precision/io_dtype combination ('" + m.precision + "', '" + m.io_dtype +
+          "') in META for '" + m.node_id + "'");
+    }
+    if (m.precision == "fp32" && m.io_dtype != "float32") {
+      throw std::runtime_error(
+          "Invalid precision/io_dtype combination ('fp32', '" + m.io_dtype +
+          "') in META for '" + m.node_id + "'");
+    }
+    if (m.min_cc < 0 || m.min_cc > 999) {
+      throw std::runtime_error(
+          "Invalid min_cc " + std::to_string(m.min_cc) + " in META for '" + m.node_id + "'");
+    }
+    if ((m.precision == "tf32" || m.precision == "fp16") && m.min_cc < 80) {
+      throw std::runtime_error(
+          "Tensor Core META config '" + m.config_id + "' requires min_cc >= 80");
+    }
+    if (m.static_smem_bytes < 0) {
+      throw std::runtime_error(
+          "Negative static_smem_bytes in META for '" + m.node_id + "'");
+    }
+    if (m.dynamic_smem_bytes != 0) {
+      throw std::runtime_error(
+          "Kernel config '" + m.config_id + "' requires dynamic SMEM (" +
+          std::to_string(m.dynamic_smem_bytes) +
+          " B), which is disabled in this static-SMEM runner");
+    }
+    if (!is_valid_identifier(m.target_arch)) {
+      throw std::runtime_error("Invalid target_arch in META: '" + m.target_arch + "'");
+    }
+
+    const OpSpec& op = *ops_by_id.at(m.node_id);
+    if (op.kind == "attention") {
+      if (op.scalar_args.size() != 4) {
+        throw std::runtime_error("Attention OP '" + op.node_id + "' requires 4 scalar arguments");
+      }
+      const std::int64_t bh = op.scalar_args[0];
+      const std::int64_t sq = op.scalar_args[1];
+      const std::int64_t sk = op.scalar_args[2];
+      if (bh < 0 || sq < 0 || sk < 0) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' has negative dimension argument");
+      }
+      if (bh > 65535) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' bh (" + std::to_string(bh) +
+            ") exceeds CUDA grid_y limit 65535");
+      }
+      if (bh > 0 && sq > 0 && static_cast<std::int64_t>(op.grid_y) != bh) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' grid_y does not match bh");
+      }
+      if (bh > 0 && sq > 0 && bh > 2147483647LL / sq) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' exceeds int32.max index bound (bh*sq)");
+      }
+      if (bh > 0 && sk > 0 && bh > 2147483647LL / sk) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' exceeds int32.max index bound (bh*sk)");
+      }
+      const std::size_t elem_size = (m.io_dtype == "float16") ? 2u : 4u;
+      const std::size_t out_bytes = buf_nbytes.at(op.out_buf_id);
+      if (out_bytes / elem_size > 2147483647ull) {
+        throw std::runtime_error(
+            "Attention OP '" + op.node_id + "' output exceeds int32.max element count");
+      }
+      for (const auto& in_id : op.input_ids) {
+        auto vit = value_nbytes.find(in_id);
+        if (vit == value_nbytes.end()) {
+          throw std::runtime_error(
+              "Attention OP '" + op.node_id + "' references unknown input '" + in_id + "'");
+        }
+        if (vit->second / elem_size > 2147483647ull) {
+          throw std::runtime_error(
+              "Attention OP '" + op.node_id + "' input '" + in_id +
+              "' exceeds int32.max element count");
+        }
+      }
+    }
+  }
+}
 
 Plan parse_plan(const std::string& plan_path) {
   std::ifstream in(plan_path);
@@ -285,40 +449,84 @@ Plan parse_plan(const std::string& plan_path) {
       iss >> plan.cuda_source_path;
     } else if (tag == "BUFFER") {
       BufferSpec b{};
-      iss >> b.id >> b.nbytes;
+      std::int64_t nbytes = -1;
+      if (!(iss >> b.id >> nbytes) || nbytes < 0) {
+        throw std::runtime_error("Malformed BUFFER record: " + line);
+      }
+      b.nbytes = static_cast<std::size_t>(nbytes);
       plan.buffers.push_back(b);
     } else if (tag == "CONSTANT") {
       TensorBlobSpec c{};
-      iss >> c.name >> c.nbytes >> c.path;
+      std::int64_t nbytes = -1;
+      if (!(iss >> c.name >> nbytes >> c.path) || nbytes < 0) {
+        throw std::runtime_error("Malformed CONSTANT record: " + line);
+      }
+      c.nbytes = static_cast<std::size_t>(nbytes);
       plan.constants.push_back(std::move(c));
     } else if (tag == "INPUT") {
       TensorBlobSpec inp{};
-      iss >> inp.name >> inp.nbytes >> inp.path;
+      std::int64_t nbytes = -1;
+      if (!(iss >> inp.name >> nbytes >> inp.path) || nbytes < 0) {
+        throw std::runtime_error("Malformed INPUT record: " + line);
+      }
+      inp.nbytes = static_cast<std::size_t>(nbytes);
       plan.inputs.push_back(std::move(inp));
+    } else if (tag == "META") {
+      OpMetaSpec m{};
+      if (!(iss >> m.node_id >> m.config_id >> m.precision >> m.io_dtype
+                >> m.static_smem_bytes >> m.dynamic_smem_bytes >> m.min_cc >> m.target_arch)) {
+        throw std::runtime_error("Malformed META record: " + line);
+      }
+      std::string extra;
+      if (iss >> extra) {
+        throw std::runtime_error("Unexpected trailing token in META record: " + extra);
+      }
+      if (plan.op_meta.count(m.node_id)) {
+        throw std::runtime_error("Duplicate META record for node '" + m.node_id + "'");
+      }
+      plan.op_meta[m.node_id] = std::move(m);
     } else if (tag == "OP") {
       OpSpec op{};
+      std::int64_t gx = -1, gy = -1, bx = -1, by = -1;
       std::size_t num_scalars = 0;
       std::size_t num_inputs = 0;
-      iss >> op.node_id >> op.kind >> op.kernel_name
-          >> op.grid_x >> op.grid_y >> op.block_x >> op.block_y
-          >> op.out_buf_id >> num_scalars >> num_inputs;
+      if (!(iss >> op.node_id >> op.kind >> op.kernel_name
+                >> gx >> gy >> bx >> by
+                >> op.out_buf_id >> num_scalars >> num_inputs) ||
+          gx < 0 || gy < 0 || bx < 0 || by < 0 ||
+          gx > 2147483647LL || gy > 65535LL || bx > 1024LL || by > 1024LL) {
+        throw std::runtime_error("Malformed or out-of-range OP record: " + line);
+      }
+      op.grid_x = static_cast<unsigned int>(gx);
+      op.grid_y = static_cast<unsigned int>(gy);
+      op.block_x = static_cast<unsigned int>(bx);
+      op.block_y = static_cast<unsigned int>(by);
       op.scalar_args.resize(num_scalars);
       for (std::size_t i = 0; i < num_scalars; ++i) {
-        iss >> op.scalar_args[i];
+        if (!(iss >> op.scalar_args[i])) {
+          throw std::runtime_error("Malformed OP scalar arg in: " + line);
+        }
       }
       op.input_ids.resize(num_inputs);
       for (std::size_t i = 0; i < num_inputs; ++i) {
-        iss >> op.input_ids[i];
+        if (!(iss >> op.input_ids[i])) {
+          throw std::runtime_error("Malformed OP input id in: " + line);
+        }
       }
       plan.ops.push_back(std::move(op));
     } else if (tag == "OUTPUT") {
       OutputSpec o{};
-      iss >> o.name >> o.buf_id >> o.nbytes >> o.path;
+      std::int64_t nbytes = -1;
+      if (!(iss >> o.name >> o.buf_id >> nbytes >> o.path) || nbytes < 0) {
+        throw std::runtime_error("Malformed OUTPUT record: " + line);
+      }
+      o.nbytes = static_cast<std::size_t>(nbytes);
       plan.outputs.push_back(std::move(o));
     } else {
       throw std::runtime_error("Unknown plan directive: " + tag);
     }
   }
+  validate_plan_structure(plan);
   return plan;
 }
 
@@ -371,12 +579,54 @@ int main(int argc, char** argv) {
         api.nvrtcCreateProgram(&prog, source.c_str(), "deepcore.cu", 0, nullptr, nullptr),
         "nvrtcCreateProgram");
 
+    int cc_major = 0;
+    int cc_minor = 0;
+    int max_static_smem = 49152;
+    check_cu(
+        api.cuDeviceGetAttribute(&cc_major, 75, device),
+        "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)");
+    check_cu(
+        api.cuDeviceGetAttribute(&cc_minor, 76, device),
+        "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)");
+    check_cu(
+        api.cuDeviceGetAttribute(&max_static_smem, 8, device),
+        "cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_BLOCK)");
+    const int device_cc = cc_major * 10 + cc_minor;
+
+    bool needs_sm80 = (source.find("mma.sync.") != std::string::npos);
+    for (const auto& op : plan.ops) {
+      if (op.grid_y > 65535u) {
+        throw std::runtime_error(
+            "Op '" + op.node_id + "' grid_y (" + std::to_string(op.grid_y) +
+            ") exceeds CUDA limit 65535");
+      }
+      auto it = plan.op_meta.find(op.node_id);
+      if (it != plan.op_meta.end()) {
+        const OpMetaSpec& m = it->second;
+        if (device_cc < m.min_cc) {
+          throw std::runtime_error(
+              "Kernel config '" + m.config_id + "' (" + m.precision + ") requires CC >= " +
+              std::to_string(m.min_cc) + ", got " + std::to_string(device_cc));
+        }
+        if (m.dynamic_smem_bytes != 0) {
+          throw std::runtime_error(
+              "Kernel config '" + m.config_id + "' requires dynamic SMEM (" +
+              std::to_string(m.dynamic_smem_bytes) + " B), which is disabled in this static-SMEM runner");
+        }
+        if (m.static_smem_bytes > max_static_smem) {
+          throw std::runtime_error(
+              "Kernel config '" + m.config_id + "' requires " +
+              std::to_string(m.static_smem_bytes) + " B static SMEM, exceeding device limit " +
+              std::to_string(max_static_smem) + " B");
+        }
+        if (m.min_cc >= 80) {
+          needs_sm80 = true;
+        }
+      }
+    }
+
     std::vector<const char*> compile_opts = {"--std=c++11"};
-    if (source.find("mma.sync.") != std::string::npos) {
-      int cc_major = 0;
-      check_cu(
-          api.cuDeviceGetAttribute(&cc_major, 75, device),
-          "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)");
+    if (needs_sm80) {
       if (cc_major < 8) {
         throw std::runtime_error(
             "CUDA Tensor Core attention kernels require Compute Capability >= 8.0");
