@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "deepcore-compiler"
 version = "0.1.0"
-description = "A correctness-first neural network graph compiler with NumPy and CUDA/NVRTC backends"
+description = "Experimental static neural-network inference compiler and CUDA runtime with NumPy and NVRTC backends"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
