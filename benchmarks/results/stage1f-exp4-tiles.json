@@ -1,0 +1,983 @@
+{
+  "experiment": "Attn-Exp 4 \u2014 Controlled Tile Configuration Sweep (Br x Bc x num_warps)",
+  "timestamp_utc": "2026-12-17T04:21:04Z",
+  "device": "NVIDIA GeForce RTX 2050",
+  "telemetry_start": {
+    "temp_c": 67,
+    "sm_mhz": 1672,
+    "mem_mhz": 7001,
+    "pstate": "P0",
+    "util_gpu_pct": 9,
+    "power_w": 10.63
+  },
+  "telemetry_end": {
+    "temp_c": 85,
+    "sm_mhz": 1830,
+    "mem_mhz": 7001,
+    "pstate": "P0",
+    "util_gpu_pct": 98,
+    "power_w": 48.59
+  },
+  "results": [
+    {
+      "d": 32,
+      "br": 16,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 56,
+        "shared_size_bytes": 7168,
+        "local_size_bytes": 16,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 993.8943862915039,
+          "kernel_only_ms": 1.0936319828033447,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 0.7894601409093186
+        },
+        "S1024": {
+          "cuda_graph_us": 3976.5119552612305,
+          "kernel_only_ms": 4.046847820281982,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 0.764180085977924
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 16,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 11520,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 736.3925298055013,
+          "kernel_only_ms": 0.8220160007476807,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.0655186880533856
+        },
+        "S1024": {
+          "cuda_graph_us": 2898.4320958455405,
+          "kernel_only_ms": 3.0300159454345703,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.0484189890870252
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 16,
+      "bc": 64,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 20224,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 648.192024230957,
+          "kernel_only_ms": 0.7567359805107117,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.2105054874465666
+        },
+        "S1024": {
+          "cuda_graph_us": 2570.885340372721,
+          "kernel_only_ms": 2.6951680183410645,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.1819940781268818
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 95,
+        "shared_size_bytes": 9472,
+        "local_size_bytes": 32,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 963.6522928873698,
+          "kernel_only_ms": 0.9605119824409485,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 0.8142355993360137
+        },
+        "S1024": {
+          "cuda_graph_us": 3659.2159271240234,
+          "kernel_only_ms": 3.7150719165802,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 0.830443272106138
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 56,
+        "shared_size_bytes": 9472,
+        "local_size_bytes": 16,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 958.8736216227213,
+          "kernel_only_ms": 0.9676799774169922,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 0.8182934482260646
+        },
+        "S1024": {
+          "cuda_graph_us": 3753.642717997233,
+          "kernel_only_ms": 3.8010880947113037,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 0.8095526069367398
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 105,
+        "shared_size_bytes": 13824,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 721.0325241088867,
+          "kernel_only_ms": 0.7311360239982605,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.0882172107567494
+        },
+        "S1024": {
+          "cuda_graph_us": 2822.4852879842124,
+          "kernel_only_ms": 2.8435840606689453,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.0766296146167076
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 13824,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 716.6634877522787,
+          "kernel_only_ms": 0.7270399928092957,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.0948513711945786
+        },
+        "S1024": {
+          "cuda_graph_us": 2789.717356363932,
+          "kernel_only_ms": 2.8126718997955322,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.089275671935615
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 128,
+        "shared_size_bytes": 22528,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 534.2528025309244,
+          "kernel_only_ms": 0.5427200198173523,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.4686680135950314
+        },
+        "S1024": {
+          "cuda_graph_us": 2076.1547088623047,
+          "kernel_only_ms": 2.0879359245300293,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.4636535682492378
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 22528,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 592.6912307739258,
+          "kernel_only_ms": 0.6031360030174255,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.3238596448037576
+        },
+        "S1024": {
+          "cuda_graph_us": 2319.3599383036294,
+          "kernel_only_ms": 2.3335039615631104,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.310176655929616
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 64,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 95,
+        "shared_size_bytes": 14080,
+        "local_size_bytes": 32,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 984.7295761108398,
+          "kernel_only_ms": 1.0106879472732544,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 0.7968075919376604
+        },
+        "S1024": {
+          "cuda_graph_us": 3870.7199096679688,
+          "kernel_only_ms": 3.9485440254211426,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 0.7850661682530359
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 64,
+      "bc": 32,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 101,
+        "shared_size_bytes": 18432,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 703.8186391194662,
+          "kernel_only_ms": 0.711679995059967,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.1148326552310681
+        },
+        "S1024": {
+          "cuda_graph_us": 2795.498530069987,
+          "kernel_only_ms": 2.821120023727417,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.0870230176038376
+        }
+      }
+    },
+    {
+      "d": 32,
+      "br": 64,
+      "bc": 64,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 128,
+        "shared_size_bytes": 27136,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 7.450580596923828e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 562.9269282023112,
+          "kernel_only_ms": 0.5713919997215271,
+          "exp0_cg_us": 784.6400022506714,
+          "speedup_vs_exp0": 1.3938576446438504
+        },
+        "S1024": {
+          "cuda_graph_us": 2198.527971903483,
+          "kernel_only_ms": 2.2220799922943115,
+          "exp0_cg_us": 3038.7712478637695,
+          "speedup_vs_exp0": 1.38218448284413
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 16,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 64,
+        "shared_size_bytes": 13824,
+        "local_size_bytes": 16,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1507.3963165283203,
+          "kernel_only_ms": 1.5493119955062866,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.5557131836148306
+        },
+        "S1024": {
+          "cuda_graph_us": 5974.698384602864,
+          "kernel_only_ms": 6.061952114105225,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.5343897527695994
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 16,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 22272,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1325.5978902180989,
+          "kernel_only_ms": 1.3598719835281372,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.6319261762625462
+        },
+        "S1024": {
+          "cuda_graph_us": 5420.544306437175,
+          "kernel_only_ms": 5.470208168029785,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.5890215838341575
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 16,
+      "bc": 64,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 39168,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1438.583501180013,
+          "kernel_only_ms": 1.4499839544296265,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.5822950182176467
+        },
+        "S1024": {
+          "cuda_graph_us": 5257.216135660808,
+          "kernel_only_ms": 5.32480001449585,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.6073209680239877
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 96,
+        "shared_size_bytes": 18176,
+        "local_size_bytes": 32,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1403.7675221761067,
+          "kernel_only_ms": 1.4366719722747803,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.5967369901311425
+        },
+        "S1024": {
+          "cuda_graph_us": 5436.757405598958,
+          "kernel_only_ms": 5.5101118087768555,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.5872650468701762
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 64,
+        "shared_size_bytes": 18176,
+        "local_size_bytes": 16,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1446.7754364013672,
+          "kernel_only_ms": 1.4807039499282837,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.5789979460190606
+        },
+        "S1024": {
+          "cuda_graph_us": 5704.170862833659,
+          "kernel_only_ms": 5.768191814422607,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.5597338630622216
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 132,
+        "shared_size_bytes": 26624,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 983.9957555135092,
+          "kernel_only_ms": 0.9912319779396057,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.8513044912374332
+        },
+        "S1024": {
+          "cuda_graph_us": 3721.8987147013345,
+          "kernel_only_ms": 3.758080005645752,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.857846448107081
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 26624,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1036.2197240193684,
+          "kernel_only_ms": 1.0577919483184814,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.808399981789542
+        },
+        "S1024": {
+          "cuda_graph_us": 3943.936030069987,
+          "kernel_only_ms": 3.973088026046753,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.8095510597224853
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 128,
+        "shared_size_bytes": 43520,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 943.0314381917318,
+          "kernel_only_ms": 0.9687039852142334,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.8882842841734714
+        },
+        "S1024": {
+          "cuda_graph_us": 3782.997449239095,
+          "kernel_only_ms": 3.8236160278320312,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.8439914738147779
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 43520,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 908.8277180989584,
+          "kernel_only_ms": 0.9195520281791687,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.921714852380867
+        },
+        "S1024": {
+          "cuda_graph_us": 3517.0987447102866,
+          "kernel_only_ms": 3.5510079860687256,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.9077986785053574
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 64,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 96,
+        "shared_size_bytes": 26880,
+        "local_size_bytes": 32,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1398.5109965006511,
+          "kernel_only_ms": 1.4140160083770752,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.5989799208753177
+        },
+        "S1024": {
+          "cuda_graph_us": 5503.82932027181,
+          "kernel_only_ms": 5.548031806945801,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.5801083948699141
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 64,
+      "bc": 32,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 132,
+        "shared_size_bytes": 35328,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1270.4341888427734,
+          "kernel_only_ms": 1.3034240007400513,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 0.659365131530549
+        },
+        "S1024": {
+          "cuda_graph_us": 5013.333320617676,
+          "kernel_only_ms": 5.0603837966918945,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 0.6368652129093769
+        }
+      }
+    },
+    {
+      "d": 64,
+      "br": 64,
+      "bc": 64,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 128,
+        "shared_size_bytes": 34816,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": false
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 717.6874796549479,
+          "kernel_only_ms": 0.7277759909629822,
+          "exp0_cg_us": 837.6800060272217,
+          "speedup_vs_exp0": 1.167193283669884
+        },
+        "S1024": {
+          "cuda_graph_us": 2819.413185119629,
+          "kernel_only_ms": 2.871295928955078,
+          "exp0_cg_us": 3192.8175926208496,
+          "speedup_vs_exp0": 1.1324404700495778
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 16,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 27136,
+        "local_size_bytes": 16,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 1.043081283569336e-07,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 2963.9338175455728,
+          "kernel_only_ms": 3.0074880123138428,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.3350444493799992
+        },
+        "S1024": {
+          "cuda_graph_us": 11749.156951904297,
+          "kernel_only_ms": 11.858943939208984,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.33716747657688984
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 16,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 83,
+        "shared_size_bytes": 43776,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 3598.131306966146,
+          "kernel_only_ms": 3.6464641094207764,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.2759903653253916
+        },
+        "S1024": {
+          "cuda_graph_us": 14240.074157714844,
+          "kernel_only_ms": 14.304287910461426,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.27818911316786993
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 16,
+      "bc": 64,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 43264,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": false
+      },
+      "prime_check_max_abs_err": 8.195638656616211e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 2391.108194986979,
+          "kernel_only_ms": 2.4268798828125,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.415309343165763
+        },
+        "S1024": {
+          "cuda_graph_us": 9445.168177286783,
+          "kernel_only_ms": 9.505887985229492,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.41941377083212034
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 96,
+        "shared_size_bytes": 35584,
+        "local_size_bytes": 32,
+        "threads_per_block": 128,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 1.043081283569336e-07,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 2819.0699259440103,
+          "kernel_only_ms": 2.849792003631592,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.3522614195409775
+        },
+        "S1024": {
+          "cuda_graph_us": 11135.82992553711,
+          "kernel_only_ms": 11.198464393615723,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.355737617031568
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 72,
+        "shared_size_bytes": 35584,
+        "local_size_bytes": 16,
+        "threads_per_block": 256,
+        "separate_kv": true
+      },
+      "prime_check_max_abs_err": 1.043081283569336e-07,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 2678.9889017740884,
+          "kernel_only_ms": 2.724735975265503,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.3706807345266324
+        },
+        "S1024": {
+          "cuda_graph_us": 10585.599899291992,
+          "kernel_only_ms": 10.664959907531738,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.3742285405708893
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 4,
+      "compiler_attributes": {
+        "num_regs": 128,
+        "shared_size_bytes": 35328,
+        "local_size_bytes": 0,
+        "threads_per_block": 128,
+        "separate_kv": false
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1849.2074330647786,
+          "kernel_only_ms": 1.8698240518569946,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.5370136179111543
+        },
+        "S1024": {
+          "cuda_graph_us": 7375.482559204102,
+          "kernel_only_ms": 7.420928001403809,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.5371083952243633
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 32,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 80,
+        "shared_size_bytes": 35328,
+        "local_size_bytes": 0,
+        "threads_per_block": 256,
+        "separate_kv": false
+      },
+      "prime_check_max_abs_err": 8.940696716308594e-08,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 1890.9866333007812,
+          "kernel_only_ms": 1.908735990524292,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.5251489124303929
+        },
+        "S1024": {
+          "cuda_graph_us": 7240.362803141276,
+          "kernel_only_ms": 7.278624057769775,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.5471319199171486
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 4,
+      "status": "infeasible_static_smem",
+      "reason": "Config (d=128, Br=32, Bc=64) exceeds 49152 B static SMEM (51712 B)"
+    },
+    {
+      "d": 128,
+      "br": 32,
+      "bc": 64,
+      "num_warps": 8,
+      "status": "infeasible_static_smem",
+      "reason": "Config (d=128, Br=32, Bc=64) exceeds 49152 B static SMEM (51712 B)"
+    },
+    {
+      "d": 128,
+      "br": 64,
+      "bc": 16,
+      "num_warps": 8,
+      "compiler_attributes": {
+        "num_regs": 96,
+        "shared_size_bytes": 44032,
+        "local_size_bytes": 32,
+        "threads_per_block": 256,
+        "separate_kv": false
+      },
+      "prime_check_max_abs_err": 1.043081283569336e-07,
+      "status": "ok",
+      "perf": {
+        "S512": {
+          "cuda_graph_us": 2375.1958211263022,
+          "kernel_only_ms": 2.4299519062042236,
+          "exp0_cg_us": 993.0495738983154,
+          "speedup_vs_exp0": 0.41809166430219546
+        },
+        "S1024": {
+          "cuda_graph_us": 9382.399876912436,
+          "kernel_only_ms": 9.452544212341309,
+          "exp0_cg_us": 3961.4336013793945,
+          "speedup_vs_exp0": 0.42221965097942776
+        }
+      }
+    },
+    {
+      "d": 128,
+      "br": 64,
+      "bc": 32,
+      "num_warps": 8,
+      "status": "infeasible_static_smem",
+      "reason": "Config (d=128, Br=64, Bc=32) exceeds 49152 B static SMEM (52224 B)"
+    },
+    {
+      "d": 128,
+      "br": 64,
+      "bc": 64,
+      "num_warps": 8,
+      "status": "infeasible_static_smem",
+      "reason": "Config (d=128, Br=64, Bc=64) exceeds 49152 B static SMEM (68608 B)"
+    }
+  ]
+}

@@ -1,0 +1,322 @@
+{
+  "experiment": "Section 10 \u2014 Peak Memory Pool & Temporary Allocation Validation",
+  "timestamp_utc": "2026-12-17T04:14:50Z",
+  "device": "NVIDIA GeForce RTX 2050",
+  "results": [
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 128,
+      "sk": 128,
+      "d": 64,
+      "theoretical_s_plus_p_bytes": 2097152,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 1572864,
+        "output_bytes": 524288,
+        "used_before_bytes": 1572864,
+        "reserved_before_bytes": 1572864,
+        "used_after_with_out_bytes": 2097152,
+        "peak_pool_used_bytes": 4718592,
+        "peak_pool_reserved_bytes": 4718592,
+        "peak_run_used_delta_bytes": 3145728,
+        "peak_temporary_alloc_bytes": 2621440,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          524288,
+          1048576,
+          1048576,
+          524288
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 1572864,
+        "output_bytes": 524288,
+        "used_before_bytes": 1572864,
+        "reserved_before_bytes": 1572864,
+        "used_after_with_out_bytes": 2097152,
+        "peak_pool_used_bytes": 2097152,
+        "peak_pool_reserved_bytes": 2097152,
+        "peak_run_used_delta_bytes": 524288,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          524288
+        ]
+      },
+      "temp_memory_eliminated_bytes": 2621440,
+      "peak_total_used_reduction_ratio": 2.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 256,
+      "sk": 256,
+      "d": 64,
+      "theoretical_s_plus_p_bytes": 8388608,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 3145728,
+        "output_bytes": 1048576,
+        "used_before_bytes": 3145728,
+        "reserved_before_bytes": 3145728,
+        "used_after_with_out_bytes": 4194304,
+        "peak_pool_used_bytes": 13631488,
+        "peak_pool_reserved_bytes": 13631488,
+        "peak_run_used_delta_bytes": 10485760,
+        "peak_temporary_alloc_bytes": 9437184,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          1048576,
+          4194304,
+          4194304,
+          1048576
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 3145728,
+        "output_bytes": 1048576,
+        "used_before_bytes": 3145728,
+        "reserved_before_bytes": 3145728,
+        "used_after_with_out_bytes": 4194304,
+        "peak_pool_used_bytes": 4194304,
+        "peak_pool_reserved_bytes": 4194304,
+        "peak_run_used_delta_bytes": 1048576,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          1048576
+        ]
+      },
+      "temp_memory_eliminated_bytes": 9437184,
+      "peak_total_used_reduction_ratio": 3.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 512,
+      "sk": 512,
+      "d": 64,
+      "theoretical_s_plus_p_bytes": 33554432,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 6291456,
+        "output_bytes": 2097152,
+        "used_before_bytes": 6291456,
+        "reserved_before_bytes": 6291456,
+        "used_after_with_out_bytes": 8388608,
+        "peak_pool_used_bytes": 44040192,
+        "peak_pool_reserved_bytes": 44040192,
+        "peak_run_used_delta_bytes": 37748736,
+        "peak_temporary_alloc_bytes": 35651584,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          2097152,
+          16777216,
+          16777216,
+          2097152
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 6291456,
+        "output_bytes": 2097152,
+        "used_before_bytes": 6291456,
+        "reserved_before_bytes": 6291456,
+        "used_after_with_out_bytes": 8388608,
+        "peak_pool_used_bytes": 8388608,
+        "peak_pool_reserved_bytes": 8388608,
+        "peak_run_used_delta_bytes": 2097152,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          2097152
+        ]
+      },
+      "temp_memory_eliminated_bytes": 35651584,
+      "peak_total_used_reduction_ratio": 5.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 1024,
+      "sk": 1024,
+      "d": 64,
+      "theoretical_s_plus_p_bytes": 134217728,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 12582912,
+        "output_bytes": 4194304,
+        "used_before_bytes": 12582912,
+        "reserved_before_bytes": 12582912,
+        "used_after_with_out_bytes": 16777216,
+        "peak_pool_used_bytes": 155189248,
+        "peak_pool_reserved_bytes": 155189248,
+        "peak_run_used_delta_bytes": 142606336,
+        "peak_temporary_alloc_bytes": 138412032,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          4194304,
+          67108864,
+          67108864,
+          4194304
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 12582912,
+        "output_bytes": 4194304,
+        "used_before_bytes": 12582912,
+        "reserved_before_bytes": 12582912,
+        "used_after_with_out_bytes": 16777216,
+        "peak_pool_used_bytes": 16777216,
+        "peak_pool_reserved_bytes": 16777216,
+        "peak_run_used_delta_bytes": 4194304,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          4194304
+        ]
+      },
+      "temp_memory_eliminated_bytes": 138412032,
+      "peak_total_used_reduction_ratio": 9.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 2048,
+      "sk": 2048,
+      "d": 64,
+      "theoretical_s_plus_p_bytes": 536870912,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 25165824,
+        "output_bytes": 8388608,
+        "used_before_bytes": 25165824,
+        "reserved_before_bytes": 25165824,
+        "used_after_with_out_bytes": 33554432,
+        "peak_pool_used_bytes": 578813952,
+        "peak_pool_reserved_bytes": 578813952,
+        "peak_run_used_delta_bytes": 553648128,
+        "peak_temporary_alloc_bytes": 545259520,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          8388608,
+          268435456,
+          268435456,
+          8388608
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 25165824,
+        "output_bytes": 8388608,
+        "used_before_bytes": 25165824,
+        "reserved_before_bytes": 25165824,
+        "used_after_with_out_bytes": 33554432,
+        "peak_pool_used_bytes": 33554432,
+        "peak_pool_reserved_bytes": 33554432,
+        "peak_run_used_delta_bytes": 8388608,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          8388608
+        ]
+      },
+      "temp_memory_eliminated_bytes": 545259520,
+      "peak_total_used_reduction_ratio": 17.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 2048,
+      "sk": 2048,
+      "d": 32,
+      "theoretical_s_plus_p_bytes": 536870912,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 12582912,
+        "output_bytes": 4194304,
+        "used_before_bytes": 12582912,
+        "reserved_before_bytes": 12582912,
+        "used_after_with_out_bytes": 16777216,
+        "peak_pool_used_bytes": 557842432,
+        "peak_pool_reserved_bytes": 557842432,
+        "peak_run_used_delta_bytes": 545259520,
+        "peak_temporary_alloc_bytes": 541065216,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          4194304,
+          268435456,
+          268435456,
+          4194304
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 12582912,
+        "output_bytes": 4194304,
+        "used_before_bytes": 12582912,
+        "reserved_before_bytes": 12582912,
+        "used_after_with_out_bytes": 16777216,
+        "peak_pool_used_bytes": 16777216,
+        "peak_pool_reserved_bytes": 16777216,
+        "peak_run_used_delta_bytes": 4194304,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          4194304
+        ]
+      },
+      "temp_memory_eliminated_bytes": 541065216,
+      "peak_total_used_reduction_ratio": 33.25
+    },
+    {
+      "b": 2,
+      "h": 8,
+      "sq": 2048,
+      "sk": 2048,
+      "d": 128,
+      "theoretical_s_plus_p_bytes": 536870912,
+      "materialized": {
+        "mode": "materialized",
+        "inputs_bytes": 50331648,
+        "output_bytes": 16777216,
+        "used_before_bytes": 50331648,
+        "reserved_before_bytes": 50331648,
+        "used_after_with_out_bytes": 67108864,
+        "peak_pool_used_bytes": 620756992,
+        "peak_pool_reserved_bytes": 620756992,
+        "peak_run_used_delta_bytes": 570425344,
+        "peak_temporary_alloc_bytes": 553648128,
+        "device_alloc_count_during_run": 4,
+        "device_alloc_sizes_bytes": [
+          16777216,
+          268435456,
+          268435456,
+          16777216
+        ]
+      },
+      "fused": {
+        "mode": "fused",
+        "inputs_bytes": 50331648,
+        "output_bytes": 16777216,
+        "used_before_bytes": 50331648,
+        "reserved_before_bytes": 50331648,
+        "used_after_with_out_bytes": 67108864,
+        "peak_pool_used_bytes": 67108864,
+        "peak_pool_reserved_bytes": 67108864,
+        "peak_run_used_delta_bytes": 16777216,
+        "peak_temporary_alloc_bytes": 0,
+        "device_alloc_count_during_run": 1,
+        "device_alloc_sizes_bytes": [
+          16777216
+        ]
+      },
+      "temp_memory_eliminated_bytes": 553648128,
+      "peak_total_used_reduction_ratio": 9.25
+    }
+  ]
+}

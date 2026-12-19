@@ -1,6 +1,6 @@
 # DeepCore
 
-**A correctness-first neural-network inference compiler with a NumPy differential oracle, generated CUDA/NVRTC kernels, and a standalone C++20 GPU host runner.**
+**A correctness-first static neural-network inference compiler with a NumPy differential oracle, NVRTC CUDA kernel generation, Tensor Core and split-K FlashDecoding attention, persistent workspace planning, and a standalone C++20 GPU runner.**
 
 [![CPU tests](https://github.com/abhii734/DeepCore/actions/workflows/tests.yml/badge.svg)](https://github.com/abhii734/DeepCore/actions/workflows/tests.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
@@ -8,206 +8,111 @@
 ![C++20 Runner](https://img.shields.io/badge/C%2B%2B20-CUDA%20Driver%20%2B%20NVRTC-00599C?logo=cplusplus&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-DeepCore lowers static tensor computation graphs—authored via its Python DSL, JSON IR, or imported ONNX models—into an optimized execution plan and native GPU kernels. It demonstrates the systems stack below training frameworks: typed SSA IR, shape/dtype validation, dead-code elimination, bounded constant folding, common subexpression elimination (CSE), private-edge fusion, last-use memory planning, CUDA C++ kernel generation (grid-stride fused elementwise, warp-shuffle/shared-memory reductions, and shared-memory tiled GEMM), and hardware-verified performance analysis.
+DeepCore lowers static tensor graphs (Python DSL, versioned JSON IR, or static-shape ONNX models excluding dynamic shapes and `Attention`) through verified optimization passes into executable CPU/GPU plans and native CUDA kernels. Every layer—typed IR validation, graph passes, liveness buffer and workspace planning, CUDA C++ code generation, configuration dispatch, C++20 driver execution, and profiling scripts—is small enough to read and audit end-to-end.
 
-The goal is **depth and verifiable correctness over framework breadth**. DeepCore is an educational systems-ML compiler, not a drop-in replacement for PyTorch, TensorRT, TVM, or XLA.
+> **Hardware scope:** All GPU latency, CUDA Graph, and Nsight Compute numbers reported below were measured on a single **`NVIDIA GeForce RTX 2050` Laptop GPU (`sm_86`, 16 SMs)** under Windows 11. Split-K FlashDecoding production routing and `auto` GEMM heuristics are scoped strictly to that validated profile; other GPUs retain existing safe fallbacks.
 
 ---
 
-## Architecture
+## What DeepCore v0.1.0 Includes
+
+| Area | Implemented Scope |
+| --- | --- |
+| **Typed SSA IR & Builder** | Static shapes, 3 dtypes (`float16`, `float32`, `float64`), 19 `Op`s, strict construction-time validation, JSON round-trip ([`src/deepcore/ir.py`](src/deepcore/ir.py), [`src/deepcore/builder.py`](src/deepcore/builder.py)). |
+| **Graph Optimization** | DCE → bounded constant folding (≤ 65,536 elements) → CSE → DCE → private-edge elementwise fusion; no fast-math or unsafe algebraic rewrites ([`src/deepcore/passes.py`](src/deepcore/passes.py)). |
+| **ONNX Importer (Optional)** | Static-shape operator importer (`Add/Sub/Mul/Div/Relu/Exp/Tanh/Neg/Sqrt/Identity/Constant/MatMul/Gemm/Reshape/Transpose/ReduceSum/Softmax/LayerNormalization`); excludes dynamic shapes and `Attention` ([`src/deepcore/onnx_import.py`](src/deepcore/onnx_import.py)). |
+| **Memory & Workspace Planning** | Last-use liveness buffer reuse (`previous.death < next.birth`) keyed by `(shape, dtype)`, plus 256-byte-aligned overflow-safe FP32 partial-state workspace reuse for split-K attention ([`src/deepcore/memory.py`](src/deepcore/memory.py)). |
+| **Custom CUDA Kernels** | Elementwise `FUSED` (NaN-safe ReLU), warp-shuffle reductions (`sum`, `softmax`, `layernorm`), FP32/FP64 rank-2 `MATMUL` (`naive`, `tiled`, adaptive `tiled_reg`, `auto`, plus `cublas`), FP32 SIMT attention, Ampere+ TF32/FP16 Tensor Core attention, and split-K FlashDecoding ([`src/deepcore/backends/cuda_codegen.py`](src/deepcore/backends/cuda_codegen.py)). |
+| **Attention Dispatch & Registry** | Deterministic registry distinguishing `fp32`, `tf32`, `fp16`-in32, and `fp16`-in16; 12 production static-SMEM attention configs (Stages 1F/1G/1H) + 9 promoted / 4 experimental split-K FlashDecoding configs (Stage 1I), with explicit `causal_offset` and `SPLITK_PROD_FALLBACK` 8-byte alignment guards ([`src/deepcore/backends/attention_registry.py`](src/deepcore/backends/attention_registry.py)). |
+| **Dual GPU Runtimes** | Python `CudaBackend` ([`src/deepcore/backends/cuda.py`](src/deepcore/backends/cuda.py)) and standalone C++20 CUDA Driver + NVRTC runner executing `.dplan` manifests with zero Python dispatch inside the timed loop ([`src/deepcore/cpp_runner.py`](src/deepcore/cpp_runner.py), [`cpp/deepcore_runner.cpp`](cpp/deepcore_runner.cpp)). |
+| **Differential Testing** | NumPy & FP64 reference oracles, fuzz/adversarial DAGs, ONNX Runtime checks, Python/C++20 parity, and executable-level `.dplan` negative tests (`195` tests, `79` CUDA tests, `92.32%` branch coverage at `24b856a`). |
+
+---
+
+## Execution Flow
 
 ![DeepCore Compiler and Execution Architecture](docs/images/architecture.png)
 
-### Key correctness invariants
-- **Private-edge fusion:** An intermediate value can be fused and kept in registers **only when it has one consumer and is not a graph output**. Shared or externally visible values remain materialized.
-- **No unsafe arithmetic rewrites:** Fast-math, reassociation, and `x + 0 -> x` are intentionally omitted so NaN payloads and signed-zero semantics stay faithful to IEEE-754 / NumPy; emitted CUDA `relu` explicitly guards NaNs (`isnan(x) ? x : fmaxf(x, 0.0f)`).
-- **Non-overlapping memory reuse:** Buffers enter same-`(shape, dtype)` free pools only at `death + 1` (`previous.death < next.birth`), while graph outputs remain pinned.
+```text
+Python API / Graph Builder / Static ONNX
+  -> Typed SSA IR & Structural Validation       (src/deepcore/ir.py, builder.py)
+  -> Graph Optimization Passes                  (src/deepcore/passes.py)
+  -> CUDA Code Generation (NVRTC kernels)       (src/deepcore/backends/cuda_codegen.py)
+  -> Memory Planning (buffers & FP32 workspace) (src/deepcore/memory.py)
+  -> Execution Configuration & Dispatch         (src/deepcore/backends/attention_registry.py)
+  -> Python CUDA Backend                        (src/deepcore/backends/cuda.py)
+     or Standalone C++20 Runner (.dplan)        (src/deepcore/cpp_runner.py, cpp/deepcore_runner.cpp)
+```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and repository component map.
 
 ---
 
-## Hardware-Verified Results (NVIDIA GeForce RTX 2050)
+## Headline Results (`NVIDIA GeForce RTX 2050`, `sm_86`, 16 SMs)
 
-All measurements below were captured on an **NVIDIA GeForce RTX 2050 Laptop GPU** (`Compute Capability 8.6`, `Driver 581.83` / `CUDA 13.0`, `CUDA Runtime 12.9`, `CuPy 14.2.0`, `Python 3.14.4`, `Windows 11`). Raw samples and environment metadata are preserved in [`benchmarks/results/cuda-mlp.json`](benchmarks/results/cuda-mlp.json) and [`benchmarks/results/cuda-gemm.json`](benchmarks/results/cuda-gemm.json).
+Environment: Windows 11, Driver `581.83` (`CUDA Driver API 13000`, `CUDA Runtime 12.9`), `CuPy 14.2.0`, `Python 3.14.4`. Complete stage-by-stage links, raw artifacts, and reproduction commands live in [`docs/RESULTS_INDEX.md`](docs/RESULTS_INDEX.md).
 
-### 1. MLP Fusion, CUDA-Event Timing, C++20 Runner & Nsight Compute (`ncu`)
+### 1. Elementwise Fusion (MLP `width=256`, `batch=256`, FP32)
+- **End-to-end host (`run()`):** `0.201 ms -> 0.171 ms` (**1.18×**); **device CUDA events (`run_device()`):** `0.111 ms -> 0.082 ms` (**1.35×**); **Nsight Compute elementwise stage:** `24.97 µs -> 6.82 µs` (**3.66×**, 4 launches → 1 launch; [`benchmarks/results/cuda-mlp.json`](benchmarks/results/cuda-mlp.json)).
+- **Modeled graph-visible activation memory:** `1,310,720 B -> 524,288 B`.
 
-![RTX 2050 MLP Latency and Nsight Compute Breakdown](docs/images/rtx2050_mlp_ncu.png)
+### 2. Custom FP32 GEMM Progression (Stages 1A–1E, paired CUDA Graph + NCU)
+- `512³` NCU duration progressed from `743.74 µs` (`naive`) → `562.14 µs` (`16×16 tiled`) → `225.34 µs` (`4×4 tiled_reg`) → `108.93 µs` (`+float4 + XOR swizzle`) → `100.90 µs` (Stage 1D 2-stage pipeline) → **`65.44 µs`** (Stage 1E `128×64`/`8×8` + `GROUP_M=4`, P0 warm).
+- `1024³` Stage 1E cut DRAM reads `3.41×` (`66.71 -> 19.58 MB`, `80.1%` L2 hit rate) and improved warm CUDA Graph replay from `750.71 -> 576.84 µs` (`592.79 µs` `cuBLAS`). **`cuBLAS` still wins on large non-power-of-two/prime shapes, shallow-`K` grids, unaligned shapes, and FP16/BF16 Tensor Core GEMMs.**
 
-| Measurement (`width=256`, `batch=256`, `float32`) | Baseline | Optimized / Fused | Speedup | Source |
-|---|---:|---:|---:|---|
-| Host wall-clock (with H2D staging, 100 repeats) | `0.201 ms` | `0.171 ms` | **1.18×** | [`cuda-mlp.json`](benchmarks/results/cuda-mlp.json) |
-| Device CUDA events (`run_device`, 100 repeats) | `0.111 ms` | `0.082 ms` | **1.35×** | [`cuda-mlp.json`](benchmarks/results/cuda-mlp.json) |
-| Standalone C++20 NVRTC runner (Tiled GEMM + Fused) | — | `0.087 ms` | — | `deepcore cpp-run` |
-| **Nsight Compute (`ncu`)** elementwise stage total | `24.97 µs` (4 launches) | `6.82 µs` (1 launch) | **3.66×** | `scripts/profile_ncu.py` |
+### 3. Attention: FP32 SIMT & Tensor Core (Stages 1F–1H)
+- **Stage 1F (`FP32 SIMT`, default):** Eliminates `O(B·H·S²)` score/probability allocations (`0 B` temporary allocation vs `512 MiB` at `B=2, H=8, S=2048`).
+- **Stage 1G (`SM 8.0+` `mma.sync` Tensor Cores, `B=2, H=8, S=1024`, paired CG):** `TF32` reaches `2.51×–3.97×` vs Stage 1F SIMT; `FP16-in32` and `FP16-in16` reach `4.71×–5.56×` vs SIMT (`3.27×–7.89×` vs materialized `cuBLAS`).
+- **Stage 1H (Independent 11-shape / 44-workload holdout):** Confirmed `44/44` correctness and zero NVRTC spills, while exposing `Sq=1` decode as the primary remaining weakness across all four families ([`docs/STAGE1H_HOLDOUT_AUDIT.md`](docs/STAGE1H_HOLDOUT_AUDIT.md)).
 
-Nsight Compute hardware counters (`--set full`, 45 replay passes per kernel) explain why:
-- The unfused elementwise kernels (`cupy_add` `6.18 µs`, `cupy_maximum` `6.50 µs`, `cupy_multiply` `6.08 µs`, `cupy_tanh` `6.21 µs`) are DRAM-bandwidth bound (`71.69%–72.73%` DRAM throughput, `20.61%–27.03%` SM compute throughput).
-- DeepCore's single fused `deepcore_output` kernel executes in `6.82 µs` (`69.09%` DRAM throughput, `100%` theoretical occupancy, `16` registers/thread), eliminating 3 intermediate DRAM round-trips and reducing modeled graph-visible activation memory from `1,310,720` bytes to `524,288` bytes.
-- CuPy's `ampere_sgemm_128x32_nn` (`19.33 µs`, `61.32%` compute throughput) dominates the remaining steady-state runtime.
+### 4. Split-K FlashDecoding (`Sq=1`, Stage 1I-4 / 1I-5C / 1I-6)
+- **Stage 1I-4 independent holdout (`28` workloads, `max_splits=16`, `40` paired CG blocks):** FP32 split-K beat existing DeepCore on **`14/14`** (**4.53×** geomean) and `cuBLAS` on **`13/14`** (**1.17×** geomean); FP16-in16 beat existing DeepCore on **`14/14`** (**3.82×** geomean) and `cuBLAS` on **`12/14`** (**1.10×** geomean) ([`docs/STAGE1I_HOLDOUT_AUDIT.md`](docs/STAGE1I_HOLDOUT_AUDIT.md)).
+- **Stage 1I-5C independent holdout (`16` disjoint `S_k`, `40` paired CG blocks, `workspace_alloc_count == 1`):**
+  - `B×H=1` FP32 `s=32` (`d=64, 128` promoted): **`7W/0T/1L`** vs cuBLAS (**1.197×** geomean), **`8/8`** vs DeepCore (**5.654×**); `d=128` hits `94.77%` NCU DRAM throughput.
+  - `B×H=1` FP16-in16 `s=64` (`d=128` promoted): **`6W/1T/1L`** vs cuBLAS (**1.159×** geomean), **`8/8`** vs Stage 1G (**19.584×**); `d=128` hits `90.74%` NCU DRAM throughput.
+  - `B×H ≥ 2` FP16-in16 `d=32` vectorized `sw8` (`vec_h4_4k_sw8_w4`, 8B-aligned Q/K/V only): **`8/8`** vs FP16 cuBLAS (**1.315×**), **`8/8`** vs scalar (**1.184×**), **`8/8`** vs Stage 1G (**4.835×**); `-72.28%` global load requests vs misaligned `k=1` scalar in NCU (`-7.07%` sectors aligned-vs-aligned in Stage 1I-5B).
+- **Stage 1I-6 production promotion (`24b856a`):** **9 promoted / 4 remaining experimental** split-K configs (`fp16_in16_d32_w4_exp`, `fp32_d32_bh1_s32_exp`, `fp16_d64_bh1_s64_exp`, `fp16_d32_bh1_s64_exp` remain experimental). Misaligned production `fp16 d=32` inputs fall back to the non-experimental Stage 1G kernel via `SPLITK_PROD_FALLBACK` ([`docs/STAGE1I6_PROMOTION_AUDIT.md`](docs/STAGE1I6_PROMOTION_AUDIT.md)).
 
-### 2. Custom CUDA GEMM (Naive vs. 16×16 Shared-Memory Tiled vs. cuBLAS)
-
-![RTX 2050 Custom CUDA GEMM vs cuBLAS](docs/images/rtx2050_gemm.png)
-
-| Matrix Size (`FP32`) | Naive CUDA | 16×16 Shared-Memory Tiled | cuBLAS (`cp.matmul`) | Tiled vs. Naive | Tiled TFLOP/s | cuBLAS TFLOP/s | Max Error vs. cuBLAS |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| `128 × 128` | `0.107 ms` | `0.045 ms` | `0.094 ms` | **2.37×** | `0.093` | `0.045` | `1.19e-6` |
-| `256 × 256` | `0.122 ms` | `0.103 ms` | `0.056 ms` | **1.18×** | `0.324` | `0.596` | `2.38e-6` |
-| `512 × 512` | `0.788 ms` | `0.630 ms` | `0.160 ms` | **1.25×** | `0.426` | `1.680` | `5.72e-6` |
-
----
-
-## Supported Operations & Backends
-
-| Operation | Static Shape/DType Inference | NumPy Oracle | CUDA Backend / Generated Kernel | Fusion Role |
-|---|---|---|---|---|
-| `add`, `sub`, `mul`, `div` (broadcasting) | Yes | Yes | Generated fused kernel / CuPy | Fusable |
-| `relu`, `exp`, `tanh`, `neg`, `sqrt` | Yes | Yes | Generated fused kernel / CuPy | Fusable |
-| Rank-2 `matmul` | Yes | Yes | `cublas` (`cp.matmul`), `naive`, or `tiled` CUDA | Region boundary |
-| `reshape`, `transpose` | Yes | Yes | CuPy | Region boundary |
-| Full/single-axis `sum`, `softmax`, `layernorm` | Yes | Yes | Warp-shuffle + `__shared__` CUDA kernel | Region boundary |
-| `FUSED` region | Nested validation | Interpreted | Generated grid-stride CUDA kernel | Composite region |
-
-CUDA code generation supports `float32` and `float64`; NumPy also supports `float16`. Unsupported dtypes and invalid graphs fail explicitly at compile/validation time.
+> *Spill note:* NVRTC reports `local_size_bytes = 0` for all promoted split-K partial and merge kernels. Nsight Compute separately reports `launch__local_mem_per_thread = n/a` on those captures, which is **not** claimed as independent hardware zero-spill proof.
 
 ---
 
 ## Quick Start
 
-Requirements: Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Full prerequisites (CUDA 12.x, CuPy, Windows WinLibs GCC / Linux GCC or Clang for C++20, and Nsight Compute) are documented in [`docs/INSTALL.md`](docs/INSTALL.md).
 
 ```bash
+# CPU install, demo, runnable example, and test suite
 uv sync
 uv run deepcore demo
+uv run python examples/mlp_fusion.py
 uv run pytest
-```
 
-### Build and compile a graph in Python
-
-```python
-import numpy as np
-from deepcore import GraphBuilder, compile_graph
-
-builder = GraphBuilder()
-x = builder.input("x", (2, 4))
-bias = builder.constant(np.array([1, 2, 3, 4], dtype=np.float32), name="bias")
-normed = builder.layernorm(builder.tanh(builder.relu(builder.add(x, bias))))
-output = builder.softmax(normed, axis=-1, name="output")
-graph = builder.build(output)
-
-compiled = compile_graph(graph, backend="numpy", optimize=True)
-result = compiled.run({"x": np.arange(8, dtype=np.float32).reshape(2, 4)})
-print(result["output"])
-```
-
-### Import a static-shape ONNX model
-
-```python
-from deepcore import compile_graph
-from deepcore.onnx_import import import_onnx
-
-graph = import_onnx("model.onnx")
-compiled = compile_graph(graph, backend="numpy", optimize=True)
-```
-
-Supported ONNX operators: `Add`, `Sub`, `Mul`, `Div`, `Relu`, `Exp`, `Tanh`, `Neg`, `Sqrt`, `MatMul`, `Gemm`, `Constant`, `Identity`, `Reshape`, `Transpose`, `ReduceSum`, `Softmax`, and `LayerNormalization`.
-
----
-
-## GPU Execution, C++20 Runner & Profiling
-
-Install CuPy + CUDA 12 Toolkit headers/NVRTC via the `gpu` extra:
-
-```bash
+# GPU install, CUDA demo, FlashDecoding + C++20 example, and full check gate
 uv sync --extra gpu
-uv run deepcore demo --backend cuda
-uv run pytest -m cuda --no-cov
+uv run python scripts/check.py --cuda
+uv run python examples/flash_decode_cpp.py
+uv run deepcore cpp-run --width 256 --batch 256 --matmul-mode tiled_reg --warmup 20 --repeat 100
+
+# Optional static-shape ONNX import support
+uv sync --extra onnx
 ```
 
-Inspect generated CUDA C++ (fused elementwise, warp-reduction, or tiled GEMM):
-
-```bash
-uv run deepcore cuda-source --width 64 --batch 32 --matmul-mode tiled --output kernel.generated.cu
-```
-
-Run the standalone **C++20 CUDA Driver + NVRTC host runner** (requires `g++`, `clang++`, or `cl` on `PATH` / WinLibs, and executes DeepCore's `MemoryPlan` buffer pool with zero Python dispatch inside the timed loop):
-
-```bash
-uv run deepcore cpp-run --width 256 --batch 256 --warmup 20 --repeat 100
-```
-
-Run benchmarks and Nsight Compute profiling:
-
-```bash
-uv run deepcore benchmark --backend cuda --width 256 --batch 256 --warmup 20 --repeat 100 --output benchmarks/results/cuda-mlp.json
-uv run deepcore gemm-benchmark --sizes 128,256,512 --warmup 10 --repeat 30 --output benchmarks/results/cuda-gemm.json
-uv run python scripts/profile_ncu.py --width 256 --batch 256 --warmup 1 --repeat 1
-```
+Note: `deepcore cpp-run` requires a source checkout or editable install and a 64-bit `g++` or `clang++` supporting C++20 (MSVC `cl.exe` is unsupported in v0.1.0; see [`docs/INSTALL.md`](docs/INSTALL.md)).
 
 ---
 
-## Quality Gates & Testing
+## Documentation Map
 
-```bash
-uv run ruff format --check
-uv run ruff check
-uv run ty check
-uv run pytest
-```
-
-Or run the full repository gate script:
-
-```bash
-uv run python scripts/check.py          # CPU checks + demo
-uv run python scripts/check.py --cuda   # CPU + GPU checks + CUDA demo
-```
-
-The test suite (**98 tests**, **93.86%** branch coverage) verifies IR invariants, broadcasting, scalar/empty tensors, DCE, constant folding, CSE, fusion boundaries, multi-branch DAG fuzzing, ONNX Runtime equivalence, non-overlapping memory plans, deterministic CUDA generation, CLI contracts, CUDA-event benchmarking, custom GEMM kernels, and the C++20 NVRTC runner.
-
-See [docs/TESTING.md](docs/TESTING.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKING.md](docs/BENCHMARKING.md), and [docs/NVIDIA_ALIGNMENT.md](docs/NVIDIA_ALIGNMENT.md).
-
----
-
-## Repository Map
-
-```text
-src/deepcore/
-  ir.py                    # Typed SSA nodes, validation, JSON serialization
-  builder.py               # Python graph-construction DSL
-  passes.py                # DCE, bounded constant folding, CSE, private-edge fusion
-  memory.py                # Last-use activation buffer planning
-  evaluate.py              # NumPy reference oracle
-  compiler.py              # Public backend-neutral entry point
-  onnx_import.py           # Static-shape ONNX importer
-  cpp_runner.py            # Execution plan exporter & C++20 runner wrapper
-  backends/
-    numpy.py               # Planned CPU execution
-    cuda_codegen.py        # Fused elementwise, warp-reduction, and naive/tiled GEMM CUDA C++
-    cuda.py                # CuPy/NVRTC runtime + CUDA-event timing
-  benchmark.py             # Synchronized host & CUDA-event measurement statistics
-  examples.py              # Deterministic MLP graph generator
-  cli.py                   # demo, benchmark, gemm-benchmark, cuda-source, cpp-run
-cpp/
-  CMakeLists.txt           # C++20 CMake configuration
-  deepcore_runner.cpp      # Standalone CUDA Driver + NVRTC host runner
-scripts/
-  check.py                 # Full local quality gate (--cuda supported)
-  profile_ncu.py           # Nsight Compute (ncu) profiler wrapper
-  plot_benchmarks.py       # Generates docs/images/ figures from benchmark JSON
-tests/                     # Unit, differential, fuzzing, ONNX Runtime, CUDA & C++20 tests
-benchmarks/results/        # Raw RTX 2050 JSON measurements
-docs/                      # Architecture, testing, benchmarking, competency map & figures
-```
-
----
-
-## Current Limitations
-
-- **Inference only:** No autograd, optimizer, or training loop.
-- **Static shapes:** Dynamic/symbolic dimensions are rejected at IR validation and ONNX import time.
-- **Bounded operator set:** Matmul is rank-2; no convolution, attention kernel, or multi-GPU/distributed execution.
-- **CPU fallback:** `NumPyBackend` interprets `FUSED` regions in Python for correctness equivalence rather than native CPU loop compilation.
-- **Tiled GEMM scope:** DeepCore's `16×16` shared-memory tiled GEMM demonstrates shared-memory reuse vs. naive global-memory GEMM and cuBLAS, not Tensor Core / WMMA parity.
+- [`docs/INSTALL.md`](docs/INSTALL.md) — Windows/Linux CPU, CUDA 12.x, C++20 compiler, and Nsight Compute setup
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — end-to-end compiler, memory planner, attention dispatch, and dual-runtime design
+- [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) — supported ops/dtypes, FP16 overflow/underflow, hardware scope, and C++20 caveats
+- [`docs/RESULTS_INDEX.md`](docs/RESULTS_INDEX.md) — complete Stage 1A–1I table linking reports, raw JSON/CSVs, and reproduction commands
+- [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) — timing layers, CUDA Graph replay, bootstrap CIs, and NCU methodology
+- [`docs/TESTING.md`](docs/TESTING.md) — test layers (13 files), coverage policy, and CI/local verification commands
+- [`docs/NVIDIA_ALIGNMENT.md`](docs/NVIDIA_ALIGNMENT.md) — GPU/compiler competency map and technical walkthrough guide
+- [`CHANGELOG.md`](CHANGELOG.md) — DeepCore v0.1.0 release notes
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, operator checklist, and benchmark rules
 
 ## License
 

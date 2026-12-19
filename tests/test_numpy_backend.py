@@ -144,3 +144,46 @@ def test_modern_ops_and_transformer_style_block():
     eg = eb.build(eb.softmax(eb.layernorm(ex)))
     eres = compile_graph(eg, optimize=True).run({"x": np.empty((0, 4), dtype=np.float32)})
     assert eres[next(iter(eres))].shape == (0, 4)
+
+
+def test_numpy_attention_reference_matches_direct_calculation():
+    rng = np.random.default_rng(12)
+    for causal in (False, True):
+        builder = GraphBuilder()
+        q = builder.input("q", (2, 3, 17, 16))
+        k = builder.input("k", (2, 3, 11, 16))
+        v = builder.input("v", (2, 3, 11, 16))
+        graph = builder.build(builder.attention(q, k, v, causal=causal, name="out"))
+        inputs = {
+            "q": rng.normal(0.0, 0.5, (2, 3, 17, 16)).astype(np.float32),
+            "k": rng.normal(0.0, 0.5, (2, 3, 11, 16)).astype(np.float32),
+            "v": rng.normal(0.0, 0.5, (2, 3, 11, 16)).astype(np.float32),
+        }
+        actual = compile_graph(graph, backend="numpy", optimize=True).run(inputs)["out"]
+        q64, k64, v64 = (
+            inputs["q"].astype(np.float64),
+            inputs["k"].astype(np.float64),
+            inputs["v"].astype(np.float64),
+        )
+        scores = np.matmul(q64, np.swapaxes(k64, -1, -2)) / np.sqrt(16.0)
+        if causal:
+            mask = np.arange(11)[None, :] <= np.arange(17)[:, None]
+            scores = np.where(mask, scores, -np.inf)
+        exps = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
+        expected = np.matmul(exps / np.sum(exps, axis=-1, keepdims=True), v64).astype(np.float32)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+    # Empty/zero-K attention must zero-fill without NaN
+    zb = GraphBuilder()
+    zq = zb.input("q", (2, 2, 5, 8))
+    zk = zb.input("k", (2, 2, 0, 8))
+    zv = zb.input("v", (2, 2, 0, 8))
+    zg = zb.build(zb.attention(zq, zk, zv, name="z"))
+    z_out = compile_graph(zg).run(
+        {
+            "q": np.zeros((2, 2, 5, 8), dtype=np.float32),
+            "k": np.empty((2, 2, 0, 8), dtype=np.float32),
+            "v": np.empty((2, 2, 0, 8), dtype=np.float32),
+        }
+    )["z"]
+    np.testing.assert_array_equal(z_out, np.zeros((2, 2, 5, 8), dtype=np.float32))

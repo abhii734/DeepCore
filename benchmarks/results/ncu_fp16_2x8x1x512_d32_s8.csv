@@ -1,0 +1,40 @@
+﻿ncu.bat : C:\Users\visab\OneDrive\Documents\GitHub\DeepCore\.venv\Lib\site-packages\cupy\_environment.py:286: 
+UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+At line:18 char:10
++   $res = & $ncu --profile-from-start off --clock-control none --cache ...
++          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (C:\Users\visab\... fails to load.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  warnings.warn(
+==WARNING== Note: Running with uncontrolled GPU caches. Profiling results may be inconsistent.
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 29300 (C:\Users\visab\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\python.exe)
+==PROF== Disconnected from process 29300
+"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size","Device","CC","Section Name","Metric Name","Metric Unit","Metric Value"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","dram__bytes_read.sum","byte","10,25,536"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","dram__bytes_write.sum","byte","3,64,672"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","70.13"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","gpu__time_duration.sum","ns","17,728"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","launch__block_size","","128"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","launch__grid_size","","128"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","launch__local_mem_per_thread","","n/a"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","launch__registers_per_thread","register/thread","33"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","launch__shared_mem_per_block_static","byte/block","544"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","62.09"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio","inst","0.15"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio","inst","15.02"
+"0","29300","python.exe","127.0.0.1","deepcore_attn_splitk_fp16_d32_w4_full","1","7","(128, 1, 1)","(8, 16, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio","inst","0.05"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_read.sum","byte","25,088"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_write.sum","byte","0"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","6.96"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","gpu__time_duration.sum","ns","3,296"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__block_size","","32"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__grid_size","","16"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__local_mem_per_thread","","n/a"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__registers_per_thread","register/thread","36"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__shared_mem_per_block_static","byte/block","0"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","2.08"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio","inst","0"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio","inst","3.66"
+"1","29300","python.exe","127.0.0.1","deepcore_attn_merge_fp16_d32","1","7","(32, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio","inst","0"

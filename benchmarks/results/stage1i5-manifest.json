@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "stage": "1I-5",
+  "track": "experimental_single_head_and_fp16_d32_vectorization",
+  "baseline_commit": "4769b3e08e05f9f1523763e674406d1fd8da84fb5267ceae16912f7d5a055086",
+  "production_modified": false,
+  "created_utc": "2026-12-19T07:48:15Z",
+  "seeds": {
+    "order_seed": 20261250,
+    "data_seed": 20261251,
+    "bootstrap_seed": 19050,
+    "bootstrap_resamples": 5000
+  },
+  "disjointness_proof": {
+    "prior_sk_excluded_count": 37,
+    "new_sk_count": 16,
+    "overlap_count": 0,
+    "verified_disjoint": true
+  },
+  "inv_a_splits_tested": [
+    16,
+    32,
+    64,
+    128
+  ],
+  "inv_a_tune": [
+    {
+      "name": "ia_tune_1x1x1x4321_d128_nc",
+      "b": 1,
+      "h": 1,
+      "sk": 4321,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ia_tune_1x1x1x6551_d128_cv",
+      "b": 1,
+      "h": 1,
+      "sk": 6551,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 6550
+    },
+    {
+      "name": "ia_tune_1x1x1x8191_d128_nc",
+      "b": 1,
+      "h": 1,
+      "sk": 8191,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ia_tune_1x1x1x10247_d64_cv",
+      "b": 1,
+      "h": 1,
+      "sk": 10247,
+      "d": 64,
+      "causal": true,
+      "causal_offset": 10246
+    }
+  ],
+  "inv_a_holdout": [
+    {
+      "name": "ia_ho_1x1x1x4999_d128_cv",
+      "b": 1,
+      "h": 1,
+      "sk": 4999,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 4998
+    },
+    {
+      "name": "ia_ho_1x1x1x7177_d128_nc",
+      "b": 1,
+      "h": 1,
+      "sk": 7177,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ia_ho_1x1x1x9203_d128_cv_mid",
+      "b": 1,
+      "h": 1,
+      "sk": 9203,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 7000
+    },
+    {
+      "name": "ia_ho_1x1x1x12289_d128_nc",
+      "b": 1,
+      "h": 1,
+      "sk": 12289,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    }
+  ],
+  "inv_b_tune": [
+    {
+      "name": "ib_tune_2x5x1x887_d32_nc",
+      "b": 2,
+      "h": 5,
+      "sk": 887,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ib_tune_3x4x1x1409_d32_cv",
+      "b": 3,
+      "h": 4,
+      "sk": 1409,
+      "d": 32,
+      "causal": true,
+      "causal_offset": 1408
+    },
+    {
+      "name": "ib_tune_1x7x1x2203_d32_nc",
+      "b": 1,
+      "h": 7,
+      "sk": 2203,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ib_tune_2x8x1x3119_d32_nc",
+      "b": 2,
+      "h": 8,
+      "sk": 3119,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    }
+  ],
+  "inv_b_holdout": [
+    {
+      "name": "ib_ho_1x9x1x1097_d32_cv",
+      "b": 1,
+      "h": 9,
+      "sk": 1097,
+      "d": 32,
+      "causal": true,
+      "causal_offset": 1096
+    },
+    {
+      "name": "ib_ho_2x7x1x1699_d32_nc",
+      "b": 2,
+      "h": 7,
+      "sk": 1699,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ib_ho_1x12x1x2699_d32_cv_mid",
+      "b": 1,
+      "h": 12,
+      "sk": 2699,
+      "d": 32,
+      "causal": true,
+      "causal_offset": 1800
+    },
+    {
+      "name": "ib_ho_2x4x1x4051_d32_nc",
+      "b": 2,
+      "h": 4,
+      "sk": 4051,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -120,6 +121,41 @@ def evaluate_node(
         if len(operands) == 3:
             normalized = normalized + operands[2].reshape(param_shape)
         return _copy_into(normalized, out)
+    if node.op is Op.ATTENTION:
+        q, k, v = operands
+        b, h, sq, d = q.shape
+        sk = k.shape[2]
+        if b == 0 or h == 0 or sq == 0:
+            return out if out is not None else np.empty(node.output_type.shape, dtype=q.dtype)
+        if sk == 0:
+            zeros = np.zeros(node.output_type.shape, dtype=q.dtype)
+            return _copy_into(zeros, out)
+        causal = bool(node.attrs.get("causal", False))
+        raw_offset = node.attrs.get("causal_offset")
+        eff_offset = 0 if raw_offset is None else int(raw_offset)
+        scale_attr = node.attrs.get("scale")
+        scale_val = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
+        q64 = q.astype(np.float64)
+        k64 = k.astype(np.float64)
+        v64 = v.astype(np.float64)
+        scores = np.matmul(q64, np.swapaxes(k64, -1, -2)) * scale_val
+        if causal:
+            q_idx = np.arange(sq, dtype=np.int64)[:, None] + np.int64(eff_offset)
+            k_idx = np.arange(sk, dtype=np.int64)[None, :]
+            valid_mask = k_idx <= q_idx
+            masked = np.where(valid_mask, scores, -np.inf)
+        else:
+            valid_mask = np.ones((sq, sk), dtype=bool)
+            masked = scores
+        row_max = np.max(masked, axis=-1, keepdims=True)
+        all_masked = ~np.isfinite(row_max) & (row_max < 0.0)
+        safe_max = np.where(all_masked, 0.0, row_max)
+        shifted = np.where(valid_mask, masked - safe_max, -np.inf)
+        exps = np.where(valid_mask, np.exp(shifted), 0.0)
+        row_sum = np.sum(exps, axis=-1, keepdims=True)
+        probs = np.where(row_sum > 0.0, exps / row_sum, 0.0)
+        result = np.matmul(probs, v64).astype(q.dtype)
+        return _copy_into(result, out)
     raise ValueError(f"{node.op.value} is evaluated directly and has no execution rule")
 
 

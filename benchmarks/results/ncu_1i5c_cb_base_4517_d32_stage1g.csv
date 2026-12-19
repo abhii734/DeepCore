@@ -1,0 +1,15 @@
+==WARNING== Note: Running with uncontrolled GPU caches. Profiling results may be inconsistent.
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 11260 (C:\Users\visab\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\python.exe)
+==PROF== Disconnected from process 11260
+"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size","Device","CC","Section Name","Metric Name","Metric Unit","Metric Value"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","dram__bytes_read.sum","byte","70,88,256"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","dram__bytes_write.sum","byte","17,23,136"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","21.45"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum","","10,179"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum","sector","1,60,312"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","launch__local_mem_per_thread","","n/a"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","launch__registers_per_thread","register/thread","96"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","launch__shared_mem_per_block_static","byte/block","15,360"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","sm__issue_active.avg.pct_of_peak_sustained_active","%","19.49"
+"0","11260","python.exe","127.0.0.1","deepcore_attn","1","7","(128, 1, 1)","(1, 9, 1)","0","8.6","Command line profiler metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","8.33"

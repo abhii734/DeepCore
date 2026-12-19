@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "stage": "1I-4",
+  "track": "independent_flash_decoding_holdout_manifest",
+  "production_enabled": false,
+  "created_utc": "2026-12-19T07:28:53Z",
+  "seeds": {
+    "manifest_seed": 20261240,
+    "data_seed": 20261241,
+    "order_seed": 20261242,
+    "bootstrap_seed": 19040,
+    "bootstrap_resamples": 5000
+  },
+  "disjointness_proof": {
+    "holdout_shape_count": 14,
+    "prior_bench_tuples": [
+      [
+        1,
+        4,
+        2048,
+        128
+      ],
+      [
+        1,
+        4,
+        4096,
+        128
+      ],
+      [
+        1,
+        5,
+        769,
+        64
+      ],
+      [
+        1,
+        8,
+        128,
+        64
+      ],
+      [
+        1,
+        9,
+        1291,
+        128
+      ],
+      [
+        2,
+        8,
+        512,
+        32
+      ],
+      [
+        2,
+        8,
+        1024,
+        64
+      ],
+      [
+        2,
+        8,
+        2048,
+        128
+      ]
+    ],
+    "prior_sk_lengths_excluded": [
+      0,
+      1,
+      5,
+      17,
+      33,
+      37,
+      64,
+      65,
+      97,
+      128,
+      129,
+      193,
+      256,
+      257,
+      512,
+      517,
+      521,
+      769,
+      1024,
+      1291,
+      2048,
+      4096,
+      4099
+    ],
+    "tuple_overlap_count": 0,
+    "sk_overlap_count": 0,
+    "verified_disjoint": true
+  },
+  "fingerprints": {
+    "source_commit": "040d9fcc10ee33f4f6cc0bd14d3f1ebfa7ec4ef636a660e7396d7976bc2be834",
+    "stage1g_frozen_tag_commit": "46b3a74baa3e31cdab4183aac47bc58b06a9e444cbc28b92d15fb38165e0c639",
+    "working_tree_diff_sha256": "e6cae490c076392e54f69f9abeb5d1be9918fb1cd9d33a81f7ad2ce7fe904533",
+    "working_tree_diff_bytes": 123669,
+    "file_sha256": {
+      "src/deepcore/backends/attention_registry.py": "7f1181db56aa72766ee099fed35212cc4822201f25001f2fa12239b245fde2f4",
+      "src/deepcore/backends/cuda_codegen.py": "5fae78922df0411c81e476e487f4df7efe837cbe61e87f08b4611ae2c85f0d54",
+      "src/deepcore/backends/cuda.py": "bd37bc3a79857f7af0c7c0da908cd26d59ba2c0e7f2f01f16deda0d91aafc311",
+      "src/deepcore/memory.py": "593388cb63d8c8e0411bd879158ca90c18e06a27e0326f04d54ff330fdbe6e70",
+      "src/deepcore/cpp_runner.py": "154a820cab8c9a8e1999fd26847f942f64d49cd28016c707deeb29de833e0b1e",
+      "cpp/deepcore_runner.cpp": "04ced32af677753922f97c1995a48580e5fad97cf3d1171251a2939e6b402285",
+      "src/deepcore/ir.py": "140ce8a2b375bc6e073ffd049a32b781b505d91b801e24ecd9645f5c0fdc4c2c",
+      "src/deepcore/builder.py": "9553e68da8c8eeee6e5c3338d7e85bb13246463485d36f0a0f29df0bcf49b4ba",
+      "src/deepcore/evaluate.py": "db485042639490de54f3e2ca806e37faadd45363fa315eb3dae6983319ec1563",
+      "benchmarks/results/stage1i-splitk.json": "a691e3f10327646a34937454b8fb6a699abe6790eacd337150563b3708b60364",
+      "benchmarks/results/stage1i-split-calibration.json": "2448032a44d703961629059f31ec94090e03c30f57f1db171a975f9b68b21dc9",
+      "benchmarks/results/stage1i-runtime-integration.json": "1ef0203fcbb1e39750ee081b24be3a212cf3874b4e2bc02c607a1f420725142c",
+      "benchmarks/results/stage1i-runtime-ncu.json": "712dc471c421e49d0608c58480d1875d869d2c32523f8a5e7cd6678b8d9de9da"
+    },
+    "frozen_policy": {
+      "target_ctas_per_sm": 5,
+      "min_keys_per_split": 32,
+      "rounding": "ceil",
+      "max_splits": 16
+    },
+    "frozen_policy_sha256": "555eef01a7c84677d714b3f666d8ccd145656cbde6dd226661d1accc7ed224aa"
+  },
+  "families": [
+    "fp32_simt",
+    "fp16_in16"
+  ],
+  "workloads": [
+    {
+      "name": "ho_1x3x1x311_d32_nc",
+      "b": 1,
+      "h": 3,
+      "sk": 311,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_1x7x1x613_d32_cv",
+      "b": 1,
+      "h": 7,
+      "sk": 613,
+      "d": 32,
+      "causal": true,
+      "causal_offset": 612
+    },
+    {
+      "name": "ho_3x4x1x1531_d32_nc",
+      "b": 3,
+      "h": 4,
+      "sk": 1531,
+      "d": 32,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_1x11x1x199_d64_nc",
+      "b": 1,
+      "h": 11,
+      "sk": 199,
+      "d": 64,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_1x3x1x997_d64_cv_mid",
+      "b": 1,
+      "h": 3,
+      "sk": 997,
+      "d": 64,
+      "causal": true,
+      "causal_offset": 600
+    },
+    {
+      "name": "ho_1x13x1x1601_d64_nc",
+      "b": 1,
+      "h": 13,
+      "sk": 1601,
+      "d": 64,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_2x6x1x3001_d64_cv",
+      "b": 2,
+      "h": 6,
+      "sk": 3001,
+      "d": 64,
+      "causal": true,
+      "causal_offset": 3000
+    },
+    {
+      "name": "ho_3x8x1x384_d64_nc",
+      "b": 3,
+      "h": 8,
+      "sk": 384,
+      "d": 64,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_1x6x1x1483_d128_cv",
+      "b": 1,
+      "h": 6,
+      "sk": 1483,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 1482
+    },
+    {
+      "name": "ho_1x7x1x2503_d128_nc",
+      "b": 1,
+      "h": 7,
+      "sk": 2503,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_2x5x1x1777_d128_cv_mid",
+      "b": 2,
+      "h": 5,
+      "sk": 1777,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 1200
+    },
+    {
+      "name": "ho_1x3x1x3571_d128_nc",
+      "b": 1,
+      "h": 3,
+      "sk": 3571,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_2x10x1x750_d128_nc",
+      "b": 2,
+      "h": 10,
+      "sk": 750,
+      "d": 128,
+      "causal": false,
+      "causal_offset": null
+    },
+    {
+      "name": "ho_1x1x1x6143_d128_cv",
+      "b": 1,
+      "h": 1,
+      "sk": 6143,
+      "d": 128,
+      "causal": true,
+      "causal_offset": 6142
+    }
+  ]
+}

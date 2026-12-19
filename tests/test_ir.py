@@ -173,3 +173,52 @@ def test_modern_ops_reject_invalid_attributes_and_shapes():
         builder.reshape("missing", (1,))
     with pytest.raises(GraphValidationError, match="Unknown builder input"):
         builder.transpose("missing")
+
+
+def test_attention_ir_validation_and_round_trip():
+    builder = GraphBuilder()
+    q = builder.input("q", (2, 3, 5, 32))
+    k = builder.input("k", (2, 3, 7, 32))
+    v = builder.input("v", (2, 3, 7, 32))
+    attn = builder.attention(q, k, v, causal=True, scale=0.125, name="attn")
+    graph = builder.build(attn)
+    assert graph.node(attn).output_type.shape == (2, 3, 5, 32)
+    restored = Graph.from_dict(graph.to_dict())
+    assert restored.to_dict() == graph.to_dict()
+
+    with pytest.raises(GraphValidationError, match="rank-4"):
+        builder.attention(builder.input("bad_rank", (2, 5, 32)), k, v)
+    with pytest.raises(GraphValidationError, match="batch/head"):
+        builder.attention(q, builder.input("bad_h", (2, 4, 7, 32)), v)
+    with pytest.raises(GraphValidationError, match="sequence lengths differ"):
+        builder.attention(q, k, builder.input("bad_v_seq", (2, 3, 8, 32)))
+    with pytest.raises(GraphValidationError, match="head dimension d"):
+        builder.attention(
+            q, builder.input("bad_k_d", (2, 3, 7, 64)), builder.input("bad_v_d", (2, 3, 7, 64))
+        )
+    with pytest.raises(GraphValidationError, match="causal"):
+        Node("a", Op.ATTENTION, (q, k, v), {"causal": "yes"}, TensorType((2, 3, 5, 32)))
+        infer_output_type(
+            Op.ATTENTION,
+            (TensorType((2, 3, 5, 32)), TensorType((2, 3, 7, 32)), TensorType((2, 3, 7, 32))),
+            {"causal": "yes"},
+        )
+    with pytest.raises(GraphValidationError, match="scale"):
+        builder.attention(q, k, v, scale=-1.0)
+    with pytest.raises(GraphValidationError, match="precision"):
+        builder.attention(q, k, v, precision="bf16")
+
+    for prec in ("fp32", "tf32", "fp16"):
+        node_id = builder.attention(q, k, v, precision=prec)
+        g_prec = builder.build(node_id)
+        assert Graph.from_dict(g_prec.to_dict()).to_dict() == g_prec.to_dict()
+
+    q16 = builder.input("q16", (1, 2, 5, 32), dtype=DType.FLOAT16)
+    k16 = builder.input("k16", (1, 2, 7, 32), dtype=DType.FLOAT16)
+    v16 = builder.input("v16", (1, 2, 7, 32), dtype=DType.FLOAT16)
+    attn16 = builder.attention(q16, k16, v16, name="attn16")
+    assert builder.build(attn16).node(attn16).output_type == TensorType(
+        (1, 2, 5, 32), DType.FLOAT16
+    )
+    with pytest.raises(GraphValidationError, match="float16 attention"):
+        builder.attention(q16, k16, v16, precision="fp32")

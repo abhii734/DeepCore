@@ -70,6 +70,7 @@ class Op(StrEnum):
     SUM = "sum"
     SOFTMAX = "softmax"
     LAYERNORM = "layernorm"
+    ATTENTION = "attention"
     FUSED = "fused"
 
 
@@ -179,6 +180,63 @@ def _infer_layernorm(
     return x_type
 
 
+def _infer_attention(
+    input_types: tuple[TensorType, ...], attributes: Mapping[str, Any]
+) -> TensorType:
+    _require_arity(Op.ATTENTION, input_types, 3)
+    _require_same_dtype(Op.ATTENTION, input_types)
+    q_type, k_type, v_type = input_types
+    if len(q_type.shape) != 4 or len(k_type.shape) != 4 or len(v_type.shape) != 4:
+        raise GraphValidationError(
+            "attention requires rank-4 Q, K, V tensors of shape (B, H, S, d)"
+        )
+    b, h, sq, d = q_type.shape
+    if k_type.shape[:2] != (b, h) or v_type.shape[:2] != (b, h):
+        raise GraphValidationError(
+            f"attention batch/head dimensions must match Q={q_type.shape}, K={k_type.shape}, V={v_type.shape}"
+        )
+    if k_type.shape[2] != v_type.shape[2]:
+        raise GraphValidationError(
+            f"attention K and V sequence lengths differ: {k_type.shape} and {v_type.shape}"
+        )
+    if d <= 0 or k_type.shape[3] != d or v_type.shape[3] != d:
+        raise GraphValidationError(
+            f"attention head dimension d must be positive and identical across Q, K, V: got {q_type.shape}, {k_type.shape}, {v_type.shape}"
+        )
+    causal = attributes.get("causal", False)
+    if not isinstance(causal, bool):
+        raise GraphValidationError("attention causal attribute must be a boolean")
+    causal_offset = attributes.get("causal_offset")
+    if causal_offset is not None:
+        if isinstance(causal_offset, bool) or not isinstance(causal_offset, int):
+            raise GraphValidationError("attention causal_offset must be an integer or None")
+        if causal_offset < 0:
+            raise GraphValidationError("attention causal_offset must be non-negative")
+        int32_max = 2_147_483_647
+        if causal_offset > int32_max:
+            raise GraphValidationError("attention causal_offset exceeds int32 maximum (2147483647)")
+        if sq > 0 and causal_offset > int32_max - (sq - 1):
+            raise GraphValidationError(
+                f"attention q_idx + causal_offset overflows int32 for sq={sq}, "
+                f"causal_offset={causal_offset}"
+            )
+    scale = attributes.get("scale")
+    if scale is not None and (
+        isinstance(scale, bool)
+        or not isinstance(scale, Real)
+        or not math.isfinite(float(scale))
+        or float(scale) <= 0.0
+    ):
+        raise GraphValidationError("attention scale must be a finite positive real number")
+    default_precision = "fp16" if q_type.dtype is DType.FLOAT16 else "fp32"
+    precision = attributes.get("precision", default_precision)
+    if not isinstance(precision, str) or precision not in {"fp32", "tf32", "fp16"}:
+        raise GraphValidationError("attention precision must be 'fp32', 'tf32', or 'fp16'")
+    if q_type.dtype is DType.FLOAT16 and precision != "fp16":
+        raise GraphValidationError("float16 attention requires precision='fp16'")
+    return TensorType((b, h, sq, d), q_type.dtype)
+
+
 def infer_output_type(
     op: Op,
     input_types: tuple[TensorType, ...],
@@ -237,6 +295,8 @@ def infer_output_type(
         return input_types[0]
     if op is Op.LAYERNORM:
         return _infer_layernorm(input_types, attributes)
+    if op is Op.ATTENTION:
+        return _infer_attention(input_types, attributes)
     raise GraphValidationError(f"{op.value} has no standalone type-inference rule")
 
 

@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "status": "PROPOSED_ONLY_NOT_APPLIED_TO_PRODUCTION",
+  "timestamp_utc": "2026-12-19T05:57:46Z",
+  "source_commit": "f560894f819fd073cbbcfa4e40ab576b31711bba89218a04e7a690d0525526fe",
+  "target_arch": "sm_86",
+  "measured_cc": 86,
+  "arch_performance_validated": true,
+  "production_dispatch_changes": [],
+  "main_track_summary": {
+    "total_workloads": 84,
+    "all_correctness_passed": true,
+    "all_zero_spills": true,
+    "materialized_wins_workloads": [
+      "fp32_simt_decode_2x8x1x512_d32_f_a0",
+      "tf32_tc_decode_2x8x1x512_d32_f_a0",
+      "fp16_in32_tc_decode_2x8x1x512_d32_f_a0",
+      "fp16_in16_tc_decode_2x8x1x512_d32_f_a0",
+      "fp32_simt_decode_2x8x1x1024_d64_f_a0",
+      "tf32_tc_decode_2x8x1x1024_d64_f_a0",
+      "fp16_in32_tc_decode_2x8x1x1024_d64_f_a0",
+      "fp16_in16_tc_decode_2x8x1x1024_d64_f_a0",
+      "fp16_in16_tc_short_low_cta_1x4x64x64_d128_f_a0",
+      "fp32_simt_medium_2x8x256x256_d128_f_a0",
+      "fp32_simt_medium_2x8x512x512_d128_f_a0",
+      "fp32_simt_long_2x8x1024x1024_d128_f_a0",
+      "fp32_simt_very_long_1x4x2048x2048_d128_f_a0",
+      "fp32_simt_rectangular_2x4x128x1024_d128_f_a0",
+      "fp16_in16_tc_rectangular_2x4x128x1024_d128_f_a0",
+      "fp32_simt_rectangular_2x4x1024x128_d128_f_a0",
+      "fp32_simt_decode_2x8x1x512_d128_f_a0",
+      "tf32_tc_decode_2x8x1x512_d128_f_a0",
+      "fp16_in32_tc_decode_2x8x1x512_d128_f_a0",
+      "fp16_in16_tc_decode_2x8x1x512_d128_f_a0",
+      "fp32_simt_prime_misaligned_2x4x131x97_d128_f_a1"
+    ]
+  },
+  "experimental_dynsmem_recommendation": {
+    "config_id": "fp32_simt_d128_br64_bc64_w8_ovl_dynsmem_exp",
+    "promote_automatically": false,
+    "shapes_meeting_5pct_ci_gain": [],
+    "shapes_with_gt_2pct_ci_regression": [
+      "fp32_simt_short_low_cta_1x4x64x64_d128_f_a0",
+      "fp32_simt_medium_2x8x256x256_d128_f_a0",
+      "fp32_simt_medium_2x8x512x512_d128_f_a0",
+      "fp32_simt_medium_causal_2x8x512x512_d128_c_a0",
+      "fp32_simt_long_2x8x1024x1024_d128_f_a0",
+      "fp32_simt_long_causal_2x8x1024x1024_d128_c_a0",
+      "fp32_simt_very_long_1x4x2048x2048_d128_f_a0",
+      "fp32_simt_rectangular_2x4x128x1024_d128_f_a0",
+      "fp32_simt_rectangular_2x4x1024x128_d128_f_a0",
+      "fp32_simt_decode_2x8x1x512_d128_f_a0",
+      "fp32_simt_prime_misaligned_2x4x131x97_d128_f_a1"
+    ],
+    "large_non_causal_multi_shape_pass": false,
+    "decision": "KEEP_EXPERIMENTAL_DO_NOT_PROMOTE",
+    "rationale": "Dynamic SMEM (>48 KB) requires cuFuncSetAttribute / max_dynamic_shared_size_bytes and .dplan schema expansion in both Python CUDA and C++20 deepcore_runner. Evaluate against regressions on short/decode/low-CTA shapes before deciding."
+  }
+}
