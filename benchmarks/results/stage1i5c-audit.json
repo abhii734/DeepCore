@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "stage": "1I-5C",
+  "git_head": "26ede58ac12286c107d0fbdc591fb5acaf232762ac858bbf77700ad81b135535",
+  "fingerprints_unchanged": true,
+  "disjointness_proof": {
+    "prior_sk_count": 53,
+    "prior_shape_tuple_count": 38,
+    "new_unique_sk_count": 16,
+    "sk_overlap_count": 0,
+    "shape_tuple_overlap_count": 0,
+    "verified_disjoint": true
+  },
+  "edge_stress_count": 17,
+  "primary_workload_count": 24,
+  "fallback_workload_count": 2,
+  "all_workspace_alloc_count_1": true,
+  "all_nvrtc_local_zero": true,
+  "summaries": {
+    "candidate_a_fp32_vs_cublas": {
+      "count": 8,
+      "wins": 7,
+      "ties": 0,
+      "losses": 1,
+      "geomean_speedup": 1.1974395775076723,
+      "regressions": [
+        {
+          "name": "c5a_1x1x1x5387_d32_cv",
+          "family": "fp32_simt",
+          "speedup": 0.8229011597595306,
+          "delta_ci95_us": [
+            6.039199233055115,
+            6.195199489593506
+          ]
+        }
+      ]
+    },
+    "candidate_a_fp32_vs_baseline": {
+      "count": 8,
+      "wins": 8,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 5.654157036210051,
+      "regressions": []
+    },
+    "candidate_a_fp16_vs_cublas": {
+      "count": 8,
+      "wins": 6,
+      "ties": 1,
+      "losses": 1,
+      "geomean_speedup": 1.159057286914777,
+      "regressions": [
+        {
+          "name": "c5a_1x1x1x7919_d64_nc",
+          "family": "fp16_in16",
+          "speedup": 0.9657992556689934,
+          "delta_ci95_us": [
+            0.5383983254432678,
+            1.4912009239196777
+          ]
+        }
+      ]
+    },
+    "candidate_a_fp16_vs_baseline": {
+      "count": 8,
+      "wins": 8,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 19.583739932224084,
+      "regressions": []
+    },
+    "candidate_b_vec_vs_cublas": {
+      "count": 8,
+      "wins": 8,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 1.3153124416660011,
+      "regressions": []
+    },
+    "candidate_b_vec_vs_scalar": {
+      "count": 8,
+      "wins": 8,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 1.183554226583084,
+      "regressions": []
+    },
+    "candidate_b_vec_vs_baseline": {
+      "count": 8,
+      "wins": 8,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 4.8345777191353365,
+      "regressions": []
+    },
+    "candidate_b_fallback_vs_scalar": {
+      "count": 2,
+      "wins": 0,
+      "ties": 2,
+      "losses": 0,
+      "geomean_speedup": 1.0008288502232883,
+      "regressions": []
+    },
+    "candidate_b_fallback_vs_baseline": {
+      "count": 2,
+      "wins": 2,
+      "ties": 0,
+      "losses": 0,
+      "geomean_speedup": 3.8163004139803602,
+      "regressions": []
+    }
+  },
+  "production_flags_during_audit": {
+    "candidate_a_all_false": true,
+    "candidate_b_all_false": true
+  }
+}
