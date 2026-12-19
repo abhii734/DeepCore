@@ -1,0 +1,48 @@
+﻿ncu.bat : C:\Users\visab\OneDrive\Documents\GitHub\DeepCore\.venv\Lib\site-packages\cupy\_environment.py:286: 
+UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+At line:12 char:10
++   $res = & $ncu --profile-from-start off --clock-control none --cache ...
++          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (C:\Users\visab\... fails to load.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  warnings.warn(
+==WARNING== Note: Running with uncontrolled GPU caches. Profiling results may be inconsistent.
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 20012 (C:\Users\visab\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\python.exe)
+==PROF== Disconnected from process 20012
+"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size","Device","CC","Section Name","Metric Name","Metric Unit","Metric Value"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_read.sum","byte","1,25,96,736"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_write.sum","byte","4,71,808"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","65.46"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","gpu__time_duration.sum","ns","1,78,624"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum","","24,642"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum","sector","3,94,272"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__block_size","","128"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__grid_size","","16"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__local_mem_per_thread","","n/a"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__registers_per_thread","register/thread","40"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","launch__shared_mem_per_block_static","byte/block","2,080"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","8.31"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio","inst","0.08"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio","inst","10.35"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio","inst","0"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__issue_active.avg.pct_of_peak_sustained_active","%","6.79"
+"0","20012","python.exe","127.0.0.1","deepcore_decode_splitk_fp32_d128_w4_full","1","7","(128, 1, 1)","(16, 1, 1)","0","8.6","Command line profiler metrics","smsp__warps_eligible.avg.per_cycle_active","warp","0.07"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_read.sum","byte","7,680"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","dram__bytes_write.sum","byte","8,576"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","3.89"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","gpu__time_duration.sum","ns","3,808"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum","","320"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum","sector","512"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","launch__block_size","","128"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","launch__grid_size","","1"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","launch__local_mem_per_thread","","n/a"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","launch__registers_per_thread","register/thread","36"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","launch__shared_mem_per_block_static","byte/block","0"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","8.28"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio","inst","0"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio","inst","2.06"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio","inst","0"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","smsp__issue_active.avg.pct_of_peak_sustained_active","%","16.84"
+"1","20012","python.exe","127.0.0.1","deepcore_decode_merge_fp32_d128","1","7","(128, 1, 1)","(1, 1, 1)","0","8.6","Command line profiler metrics","smsp__warps_eligible.avg.per_cycle_active","warp","0.17"
