@@ -2,13 +2,13 @@
 
 ## 1. Executive Summary
 
-Stage 1H-3 built and executed a reproducible offline autotuning harness ([autotune_attention.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/autotune_attention.py)) on the frozen Stage 1G/1H-2 production attention registry without modifying any production kernel, dispatcher threshold, precision default, or GEMM path.
+Stage 1H-3 built and executed a reproducible offline autotuning harness ([autotune_attention.py](../scripts/autotune_attention.py)) on the frozen Stage 1G/1H-2 production attention registry without modifying any production kernel, dispatcher threshold, precision default, or GEMM path.
 
 Key outcomes on `NVIDIA GeForce RTX 2050` (`sm_86`, Driver `581.83`, CUDA Driver `13000`, CUDA Runtime `12090`, CuPy `14.2.0`):
 
 - **Disjoint manifests generated before timing:**
-  - Tuning manifest: `21` shapes × `4` isolated families = `84` workloads ([stage1h-tuning-manifest.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-tuning-manifest.json), SHA-256 `64a2c28058ac680b0a442ab7629368f4e557ecf91d0d6f1538b280ee620ea17b`).
-  - Holdout manifest: `11` shapes × `4` families = `44` workloads ([stage1h-holdout-manifest.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-holdout-manifest.json)), verified **`0` overlapping `(B, H, S_q, S_k, d, causal)` shapes**, untouched during tuning.
+  - Tuning manifest: `21` shapes × `4` isolated families = `84` workloads ([stage1h-tuning-manifest.json](../benchmarks/results/stage1h-tuning-manifest.json), SHA-256 `64a2c28058ac680b0a442ab7629368f4e557ecf91d0d6f1538b280ee620ea17b`).
+  - Holdout manifest: `11` shapes × `4` families = `44` workloads ([stage1h-holdout-manifest.json](../benchmarks/results/stage1h-holdout-manifest.json)), verified **`0` overlapping `(B, H, S_q, S_k, d, causal)` shapes**, untouched during tuning.
 - **Main production-enabled track (`84/84` workloads):**
   - `84/84` passed the precision-specific FP64 NumPy correctness gate.
   - `84/84` compiled with `local_bytes = 0` (zero local-memory spills).
@@ -19,10 +19,10 @@ Key outcomes on `NVIDIA GeForce RTX 2050` (`sm_86`, Driver `581.83`, CUDA Driver
     - `fp16_in32_tc`: `18` wins, `3` losses, `0` ties (`0.66x–8.40x` vs FP32 cuBLAS).
     - `fp16_in16_tc`: `16` wins, `5` losses, `0` ties (`0.48x–4.19x` vs FP16 cuBLAS).
 - **Experimental `>48 KB` dynamic-SMEM track (`fp32_simt_d128_br64_bc64_w8_ovl_dynsmem_exp`):**
-  - Kept strictly outside production dispatch ([stage1h-experimental-dynsmem.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-experimental-dynsmem.json)).
+  - Kept strictly outside production dispatch ([stage1h-experimental-dynsmem.json](../benchmarks/results/stage1h-experimental-dynsmem.json)).
   - Passed correctness (`11/11`, `max_abs_error <= 2.38e-7`), **but spilled `64 B/thread` to local memory** (`regs_per_thread = 121`, `requested_dyn_smem_bytes = 67,584 B`) and **regressed on `11/11` `d=128` tuning shapes by `+43.1%` to `+109.7%`** (95% paired bootstrap CIs all strictly above `0`).
   - **Decision: `KEEP_EXPERIMENTAL_DO_NOT_PROMOTE`.** Do not add `>48 KB` dynamic-SMEM support to Python CUDA or the standalone C++20 runner.
-- **Proposed policy only:** [stage1h-policy.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-policy.json) records `"status": "PROPOSED_ONLY_NOT_APPLIED_TO_PRODUCTION"` and `"production_dispatch_changes": []`.
+- **Proposed policy only:** [stage1h-policy.json](../benchmarks/results/stage1h-policy.json) records `"status": "PROPOSED_ONLY_NOT_APPLIED_TO_PRODUCTION"` and `"production_dispatch_changes": []`.
 
 > **Scope note:** All performance numbers apply solely to the measured `NVIDIA GeForce RTX 2050` (`sm_86`, 16 SMs, 4 GB VRAM, 1 MiB L2) under the recorded CUDA/CuPy environment. Do not generalize to other GPUs or architectures.
 
@@ -133,7 +133,7 @@ Key structural takeaways:
 - **Same-dtype `FP16` vs `FP16` cuBLAS exposes the true fused-vs-materialized trade-off:** `fp16_in16_tc` stays `1.28x–4.19x` faster on medium/long sequences (while cutting `S+P` memory from `64 MiB` to `2–4 MiB`), but drops below `1.0x` on `short_low_cta_d128` (`0.71x`) and `rectangular_128x1024_d128` (`0.92x`) in addition to decode.
 - **Production `fp32_simt` at `d=128` remains slower than materialized FP32 cuBLAS on non-causal, rectangular, and misaligned prime shapes** (`0.60x–0.80x`), even though it eliminates up to `120–124 MiB` of intermediate `S+P` buffers.
 
-Full per-workload CUDA Graph, CUDA-event, `run_device`, end-to-end host, dispatch overhead, and memory values live in [stage1h-tuning.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-tuning.json).
+Full per-workload CUDA Graph, CUDA-event, `run_device`, end-to-end host, dispatch overhead, and memory values live in [stage1h-tuning.json](../benchmarks/results/stage1h-tuning.json).
 
 ---
 
@@ -183,7 +183,7 @@ Candidate: `fp32_simt_d128_br64_bc64_w8_ovl_dynsmem_exp` (`production_enabled = 
 
 ## 7. Proposed Policy (Not Applied to Production) & Unresolved Issues
 
-From [stage1h-policy.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-policy.json):
+From [stage1h-policy.json](../benchmarks/results/stage1h-policy.json):
 
 - `status`: `PROPOSED_ONLY_NOT_APPLIED_TO_PRODUCTION`
 - `production_dispatch_changes`: `[]` (Stage 1H-2 deterministic registry dispatch remains unchanged)

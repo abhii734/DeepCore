@@ -19,7 +19,7 @@ All Stage 1I-4 artifacts were verified bit-for-bit unmodified:
 | Pre-safeguard `attention_registry.py` | `7f1181db56aa72766ee099fed35212cc4822201f25001f2fa12239b245fde2f4` |
 | Pre-safeguard `git diff 040d9fc` (`123,669 B`) | `e6cae490c076392e54f69f9abeb5d1be9918fb1cd9d33a81f7ad2ce7fe904533` |
 
-Exact paired 95% CIs for all three cuBLAS-loss cases have been added to [STAGE1I_HOLDOUT_AUDIT.md](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/docs/STAGE1I_HOLDOUT_AUDIT.md) (measurement JSONs and all 6 raw `ncu_1i4_*.csv` files untouched).
+Exact paired 95% CIs for all three cuBLAS-loss cases have been added to [STAGE1I_HOLDOUT_AUDIT.md](STAGE1I_HOLDOUT_AUDIT.md) (measurement JSONs and all 6 raw `ncu_1i4_*.csv` files untouched).
 
 ---
 
@@ -47,14 +47,14 @@ Explicitly retained on existing Stage 1F/1G/1H paths:
 
 ## 3. Non-Activating Safeguards Implemented Now (for Verification)
 
-Added without altering any lifecycle flag or runtime routing in [attention_registry.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/attention_registry.py):
+Added without altering any lifecycle flag or runtime routing in [attention_registry.py](../src/deepcore/backends/attention_registry.py):
 - `DeviceProfile.device_name: str | None = None` (populated in `DeviceProfile.from_cupy_device()`).
 - `VALIDATED_RTX2050_DECODE_DEVICE_NAME = "NVIDIA GeForce RTX 2050"`.
 - `DecodePromotionRule` & `PROMOTION_CANDIDATE_DECODE_RULES` (5 candidate configs; `decode_splitk_fp16_in16_d32_w4_exp` intentionally omitted).
 - `is_validated_rtx2050_decode_profile(device)` (all 9 hardware identity fields must match).
 - `is_decode_splitk_promotion_eligible(graph, node, device_profile=...) -> tuple[bool, str]` (read-only gate covering op type, exact device profile, `Sq==1`, `d ∈ {32,64,128}`, strict `(precision, io_dtype)`, explicit `causal_offset` when causal, candidate allowlist, `min_bh`, FP32 accum/workspace invariant, CC, and static SMEM).
 
-Unit & CUDA tests added in [test_decode_splitk.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/tests/test_decode_splitk.py) verify every rule, exclusion, architecture rejection, live `DeviceProfile.device_name`, and FP32 accumulation/workspace invariant.
+Unit & CUDA tests added in [test_decode_splitk.py](../tests/test_decode_splitk.py) verify every rule, exclusion, architecture rejection, live `DeviceProfile.device_name`, and FP32 accumulation/workspace invariant.
 
 ---
 

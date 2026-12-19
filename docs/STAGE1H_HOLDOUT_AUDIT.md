@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-Stage 1H-4 independently evaluated the **frozen Stage 1H-3 dispatch policy** ([stage1h-policy.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-policy.json), SHA-256 `10fd2278f81ad17647f7fcfd7c8927d742dec977cfc64059f3c4a4e7a2f44017`) against the **previously untouched 44-workload Stage 1H-3 holdout** ([stage1h-holdout-manifest.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-holdout-manifest.json)) using [validate_stage1h_holdout.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/validate_stage1h_holdout.py).
+Stage 1H-4 independently evaluated the **frozen Stage 1H-3 dispatch policy** ([stage1h-policy.json](../benchmarks/results/stage1h-policy.json), SHA-256 `10fd2278f81ad17647f7fcfd7c8927d742dec977cfc64059f3c4a4e7a2f44017`) against the **previously untouched 44-workload Stage 1H-3 holdout** ([stage1h-holdout-manifest.json](../benchmarks/results/stage1h-holdout-manifest.json)) using [validate_stage1h_holdout.py](../scripts/validate_stage1h_holdout.py).
 
 Because Stage 1H-3 recommended `"production_dispatch_changes": []` and `"KEEP_EXPERIMENTAL_DO_NOT_PROMOTE"` for the `>48 KB` dynamic-SMEM SIMT candidate, the frozen Stage 1H-3 policy is **identical to Stage 1H-2 deterministic registry dispatch** (`1` production-enabled configuration per `(precision, io_dtype, head_dim)` cell; `12` production configs total).
 
@@ -30,7 +30,7 @@ Key outcomes on `NVIDIA GeForce RTX 2050` (`sm_86`, CC `8.6`, Driver `581.83`, C
 
 ## 2. Artifact Freeze & SHA-256 Hashes
 
-Recorded prior to loading holdout workloads (also stored in [stage1h-holdout-audit.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-holdout-audit.json)):
+Recorded prior to loading holdout workloads (also stored in [stage1h-holdout-audit.json](../benchmarks/results/stage1h-holdout-audit.json)):
 
 - Branch / `HEAD`: `stage-1h-attention-dispatch` / `e80bbd23e704014d41f1375ebae1c76f0e4b97346e3be0eb74d7361aafea2f70`
 - Stage 1G frozen tag (`stage-1g-tensor-core-frozen`): `46b3a74baa3e31cdab4183aac47bc58b06a9e444cbc28b92d15fb38165e0c639`
@@ -66,7 +66,7 @@ Recorded prior to loading holdout workloads (also stored in [stage1h-holdout-aud
   - Start: `58°C, 1455 MHz SM, 7001 MHz mem, P0, 7% util, 13.74 W`
   - End: `62°C, 1852 MHz SM, 7001 MHz mem, P0, 77% util, 17.68 W`
 - Dispatch overhead (`dispatch_attention()`): `min = 32.2 µs`, `median = 56.6 µs`, `max = 97.8 µs` (cached at compile time, not on the per-call execution path).
-- Separate channels retained in [stage1h-holdout-results.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1h-holdout-results.json): normalized CUDA Graph, unnormalized replay duration, CUDA-event `run_allocated`, `run_device`, end-to-end host `run()`, dispatch overhead, and memory accounting. Note that `pool_used_bytes` reflects **both** fused buffers and materialized `scores`/`probs`/`mat_out` tensors allocated concurrently in the benchmark harness, whereas `planned_fused_bytes` vs `score_plus_probs_bytes` isolates the buffer-size reduction (e.g., `long_prime_1x7x991x991_d128`: `S+P = 52.45 MiB` → `planned = 3.39 MiB` in FP32, `26.22 MiB` → `1.69 MiB` in FP16).
+- Separate channels retained in [stage1h-holdout-results.json](../benchmarks/results/stage1h-holdout-results.json): normalized CUDA Graph, unnormalized replay duration, CUDA-event `run_allocated`, `run_device`, end-to-end host `run()`, dispatch overhead, and memory accounting. Note that `pool_used_bytes` reflects **both** fused buffers and materialized `scores`/`probs`/`mat_out` tensors allocated concurrently in the benchmark harness, whereas `planned_fused_bytes` vs `score_plus_probs_bytes` isolates the buffer-size reduction (e.g., `long_prime_1x7x991x991_d128`: `S+P = 52.45 MiB` → `planned = 3.39 MiB` in FP32, `26.22 MiB` → `1.69 MiB` in FP16).
 
 ---
 

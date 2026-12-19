@@ -8,7 +8,7 @@ Isolated experimental investigation on branch `stage-1i5-decode-optimization`, b
 
 ## 1. Disjoint Manifest & Experimental Scope
 
-Script: [exp_stage1i5_decode.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/exp_stage1i5_decode.py) · Manifest: [stage1i5-manifest.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-manifest.json).
+Script: [exp_stage1i5_decode.py](../scripts/exp_stage1i5_decode.py) · Manifest: [stage1i5-manifest.json](../benchmarks/results/stage1i5-manifest.json).
 
 - **`16` brand-new `S_k` lengths**, programmatically verified **zero overlap** with all `37` prior `S_k` values consumed in Stages 1I-2, 1I-3B, 1I-3C, and 1I-4.
 - Split cleanly into disjoint `tune` and `holdout` subsets for both investigations (`40` randomized paired CUDA Graph blocks per workload, `k_reps=20`, 5,000-resample bootstrap 95% CIs on `NVIDIA GeForce RTX 2050`, `sm_86`, 16 SMs).
@@ -17,7 +17,7 @@ Script: [exp_stage1i5_decode.py](file:///c:/Users/visab/OneDrive/Documents/GitHu
 
 ## 2. Investigation A — `B×H = 1` Long-Context Split-K (`s ∈ {16, 32, 64, 128}`)
 
-Raw data: [stage1i5-inv-a-results.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-inv-a-results.json).
+Raw data: [stage1i5-inv-a-results.json](../benchmarks/results/stage1i5-inv-a-results.json).
 
 ### Tuning Summary (`4` shapes × `{fp32_simt, fp16_in16}`)
 
@@ -57,7 +57,7 @@ Raw data: [stage1i5-inv-a-results.json](file:///c:/Users/visab/OneDrive/Document
 
 ## 3. Investigation B — `FP16-in16 d=32` Vectorized Sub-Warp Multi-Key Loads
 
-Raw data: [stage1i5-inv-b-results.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-inv-b-results.json).
+Raw data: [stage1i5-inv-b-results.json](../benchmarks/results/stage1i5-inv-b-results.json).
 
 Correctness: **`300/300`** sub-warp variant checks passed vs FP64 NumPy (`sk ∈ {0,1,3,5,7,17,63,509}`, causal omitted/zero/mid, misaligned `align=1/3`, `65,518`, `65,520` overflow propagation, `splits ∈ {1,2,4,8,16}`), **`0` NVRTC `local_size_bytes` spills**. Every variant uses a uniform `j_base` loop so `__shfl_xor_sync(0xffffffffu, ...)` never diverges on uneven tails.
 
@@ -89,7 +89,7 @@ Correctness: **`300/300`** sub-warp variant checks passed vs FP64 NumPy (`sk ∈
 
 ## 4. Nsight Compute Evidence (`ncu` 2026.4.1, `--clock-control none --cache-control none`)
 
-Summary: [stage1i5-ncu.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-ncu.json) · [stage1i5-ncu.csv](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-ncu.csv) (all 10 raw `ncu_1i5_*.csv` files preserved under `benchmarks/results/`).
+Summary: [stage1i5-ncu.json](../benchmarks/results/stage1i5-ncu.json) · [stage1i5-ncu.csv](../benchmarks/results/stage1i5-ncu.csv) (all 10 raw `ncu_1i5_*.csv` files preserved under `benchmarks/results/`).
 
 | Target | Kernel | Grid | Dur (µs) | `dram__throughput` | Read (B) | Write (B) | Regs / SMEM / NCU Local | Active Warps | Elig/cyc | Issue Act | LD Req / Sectors (Sec/Req) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |

@@ -8,7 +8,7 @@ Independent validation of frozen **Candidate A** (`B×H=1` long-context split-K:
 
 ## 1. Frozen Source & Policy Fingerprints
 
-Manifest: [stage1i5c-manifest.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5c-manifest.json) · Results: [stage1i5c-results.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5c-results.json) · Audit: [stage1i5c-audit.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5c-audit.json).
+Manifest: [stage1i5c-manifest.json](../benchmarks/results/stage1i5c-manifest.json) · Results: [stage1i5c-results.json](../benchmarks/results/stage1i5c-results.json) · Audit: [stage1i5c-audit.json](../benchmarks/results/stage1i5c-audit.json).
 
 `fingerprints_verified_equal = True` before timing, during execution, and during audit.
 
@@ -90,7 +90,7 @@ Verified programmatically before timing inside `validate_stage1i5c_holdout.py ma
 
 ## 5. Nsight Compute (`--clock-control none --cache-control none`)
 
-Summary: [stage1i5c-ncu.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5c-ncu.json) · [stage1i5c-ncu.csv](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5c-ncu.csv) (7 raw `ncu_1i5c_*.csv` captures preserved).
+Summary: [stage1i5c-ncu.json](../benchmarks/results/stage1i5c-ncu.json) · [stage1i5c-ncu.csv](../benchmarks/results/stage1i5c-ncu.csv) (7 raw `ncu_1i5c_*.csv` captures preserved).
 
 | Target | Kernel | Grid | `dram__throughput` | Read / Write (B) | Regs / SMEM | Active Warps | Issue Active | Global LD Req / Sectors | NCU Local |
 | --- | --- | --- | ---: | --- | --- | ---: | ---: | --- | --- |

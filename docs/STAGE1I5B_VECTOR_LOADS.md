@@ -24,9 +24,9 @@ Experimental integration on branch `stage-1i5-decode-optimization`, building on 
 
 ## 2. Integrated-Runtime Reproduction (`40` Paired CUDA Graph Blocks, `k_reps=20`)
 
-> Uses the Stage 1I-5 exploration shapes from [stage1i5-manifest.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5-manifest.json). This is reproduction evidence only, **NOT an independent holdout**.
+> Uses the Stage 1I-5 exploration shapes from [stage1i5-manifest.json](../benchmarks/results/stage1i5-manifest.json). This is reproduction evidence only, **NOT an independent holdout**.
 
-Raw artifacts: [stage1i5b-runtime-repro.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5b-runtime-repro.json) · [verify_stage1i5b_runtime.py](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/verify_stage1i5b_runtime.py).
+Raw artifacts: [stage1i5b-runtime-repro.json](../benchmarks/results/stage1i5b-runtime-repro.json) · [verify_stage1i5b_runtime.py](../scripts/verify_stage1i5b_runtime.py).
 
 - **`8/8` wins vs scalar `d=32`** (`1.02×–1.54×`)
 - **`8/8` wins vs Stage 1G baseline** (`3.11×–5.81×`)
@@ -48,7 +48,7 @@ Raw artifacts: [stage1i5b-runtime-repro.json](file:///C:/Users/visab/OneDrive/Do
 
 ## 3. Nsight Compute (`2×4×1×4051 d=32 s=16`, `--clock-control none --cache-control none`)
 
-Summary: [stage1i5b-ncu.json](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5b-ncu.json) · [stage1i5b-ncu.csv](file:///C:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i5b-ncu.csv) (raw captures: `ncu_1i5b_vec_4051_aligned.csv`, `ncu_1i5b_scalar_4051_aligned.csv`, `ncu_1i5b_vec_4051_misaligned_k1.csv`).
+Summary: [stage1i5b-ncu.json](../benchmarks/results/stage1i5b-ncu.json) · [stage1i5b-ncu.csv](../benchmarks/results/stage1i5b-ncu.csv) (raw captures: `ncu_1i5b_vec_4051_aligned.csv`, `ncu_1i5b_scalar_4051_aligned.csv`, `ncu_1i5b_vec_4051_misaligned_k1.csv`).
 
 | Target | Launched Kernel | `dram__throughput` | Read / Write (B) | Regs / SMEM | Active Warps | Issue Active | Global LD Req / Sectors | NCU Local |
 | --- | --- | ---: | --- | --- | ---: | ---: | --- | --- |

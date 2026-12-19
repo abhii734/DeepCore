@@ -1,53 +1,39 @@
-# GPU/compiler competency map
+# GPU & Compiler Competency Map
 
-This document maps implementation evidence to competencies commonly exercised by GPU, deep-learning systems, and compiler engineering work. It is **not** a claim about a currently open job, an official NVIDIA endorsement, or a guarantee of interview selection. Always tailor the project to the exact current role description.
+This document maps DeepCore's inspectable implementation to competencies commonly exercised in GPU, deep-learning systems, and compiler engineering. It is **not** an official NVIDIA endorsement or a guarantee of interview selection.
 
-| Competency | Inspectable project evidence | How to discuss it honestly |
-|---|---|---|
-| Static analysis and IR design | `src/deepcore/ir.py` | Explain SSA, topological order, static shape/dtype validation, and why invalid programs fail before execution. |
-| Graph optimization | `src/deepcore/passes.py` | Explain DCE, bounded folding, consumer counts, output visibility, and why reassociation/fast-math is not enabled casually. |
-| Numerical correctness | `tests/test_passes.py`, `tests/test_cuda_backend.py` | Show differential testing against unoptimized NumPy, broadcasting cases, shared intermediates, and the NaN-safe ReLU guard. |
-| Parallel programming | `src/deepcore/backends/cuda_codegen.py` | Walk through grid-stride loops, output-to-input coordinate mapping, broadcast strides, and one kernel per fused region. |
-| GPU execution | `src/deepcore/backends/cuda.py` | Explain NVRTC initialization, CuPy fallback operators, launch configuration, device buffers, and stream synchronization. |
-| Memory optimization | `src/deepcore/memory.py`, `tests/test_memory.py` | Derive live intervals and prove reused buffers do not overlap. Distinguish modeled bytes from measured allocator memory. |
-| Performance methodology | `src/deepcore/benchmark.py`, `docs/BENCHMARKING.md` | Explain warmup, interleaving, synchronization, raw samples, p95, and why one timing does not establish a hardware bottleneck. |
-| Software engineering | `tests/`, `.github/workflows/tests.yml`, `pyproject.toml` | Show test-first contracts, static checks, CPU version matrix, hardware-marked tests, and reproducible packaging. |
-| Technical communication | `README.md`, `docs/ARCHITECTURE.md` | Give a small example, state the exact transformation, and disclose boundaries instead of claiming framework parity. |
+| Competency | Inspectable Evidence | Honest Framing |
+| --- | --- | --- |
+| Static analysis & IR design | `src/deepcore/ir.py`, `src/deepcore/builder.py` | Explain SSA, topological order, static shape/dtype validation, JSON round-tripping, and why invalid graphs fail before execution. |
+| Graph optimization | `src/deepcore/passes.py` | Explain DCE, bounded constant folding, CSE, private-edge fusion, shared intermediates, and why fast-math/reassociation stay disabled. |
+| Differential correctness & fuzzing | `tests/test_adversarial.py`, `tests/test_passes.py`, `tests/test_onnx_import.py` | Walk through random multi-branch DAG fuzzing, NaN-safe ReLU, FP64 attention oracles, FP16 `65,520` overflow contracts, and ONNX Runtime checks. |
+| Static-shape model import | `src/deepcore/onnx_import.py` | Show static-shape operator lowering (18 ONNX ops, excluding dynamic shapes and `Attention`). |
+| Register-tiled & pipelined GEMM | `src/deepcore/backends/cuda_codegen.py` | Explain Stage 1A–1E progression (`naive` → `tiled` → `64×64`/`4×4` + XOR swizzle + 2-stage pipeline → `128×64`/`8×8` + `GROUP_M=4`), and honestly explain where `cuBLAS` still wins. |
+| Tensor Core & online-softmax attention | `src/deepcore/backends/attention_registry.py`, `cuda_codegen.py` | Explain `FP32 SIMT` (Stage 1F) vs `mma.sync` `TF32` / `FP16-in32` / `FP16-in16` (Stage 1G), static SMEM limits, and explicit precision separation. |
+| Split-K FlashDecoding & vector loads | `src/deepcore/backends/attention_registry.py`, `cuda_codegen.py` | Explain why `Sq=1` underutilizes matrix-tiled attention, precision-specific `B×H=1` split caps (`32`/`64`), FP32 partial-state merge stability, `vec_h4_4k_sw8_w4` `uint2` loads, and `SPLITK_PROD_FALLBACK`. |
+| Memory & workspace planning | `src/deepcore/memory.py`, `tests/test_memory.py` | Derive `death < birth` reuse intervals and 256-byte-aligned overflow-safe workspace layout; distinguish modeled bytes from measured allocator memory. |
+| Host systems & C++20 runtime | `src/deepcore/cpp_runner.py`, `cpp/deepcore_runner.cpp` | Walk through `.dplan` export, metadata validation, negative tests, CUDA Driver + NVRTC execution, and zero-Python timed loops. |
+| Performance methodology | `docs/BENCHMARKING.md`, `docs/RESULTS_INDEX.md` | Explain CUDA Graph replay, paired bootstrap CIs, NCU cold vs warm replay, disjoint holdouts, and preserving regressions. |
 
-## Strong interview walkthrough
+## Core Engineering Questions DeepCore Answers
 
-1. Start with `matmul -> add -> ReLU -> scale -> tanh`.
-2. Show the IR before and after optimization.
-3. Explain why `add -> ReLU -> scale -> tanh` can fuse, but a shared intermediate cannot disappear.
-4. Export the generated CUDA with `uv run deepcore cuda-source` and trace one output coordinate through a broadcast input.
-5. Show a memory interval and explain the `death < birth` reuse condition.
-6. Run the differential tests and discuss NaN behavior.
-7. Present raw benchmark JSON and identify whether the workload is likely launch-, memory-, or matmul-dominated.
-8. State the next experiment before claiming a conclusion. Nsight Compute should test that hypothesis.
+1. **How does the compiler represent an attention operation?** As a typed `Op.ATTENTION` node in SSA IR (`(B, H, Sq, d)` inputs, explicit `precision`, `causal`, and optional `causal_offset` attributes) validated before lowering.
+2. **Why does GEMM use register tiling?** To raise arithmetic intensity (FMA per shared-memory load) and relieve shared-memory pipe saturation (`mio_throttle`) — progressing from `0.5` FMA/LDS (`16×16 tiled`) to `2.0` (`4×4`) and Stage 1E's `128×64`/`8×8` tile with `GROUP_M=4` L2 swizzling.
+3. **Why does split-K help single-query decoding?** With `Sq == 1`, a matrix-tiled kernel launches only `B×H` CTAs and starves SMs; splitting along `S_k` creates parallel CTAs across the KV cache and lifts DRAM throughput on RTX 2050 (`49.09% → 80.47%` on `7919 d=64`, up to `94.77%` on `14327 d=128`).
+4. **How does partial softmax merge remain numerically stable?** Each split outputs FP32 `(O_s, m_s, l_s)`. The merge rescales each partition by `exp(m_s - m_global)` in FP32, skipping empty partitions, handling all-masked zero outputs, and preserving legitimate non-finite `Inf`/`NaN` values (`any_nan`).
+5. **Why can FP16 be faster yet less numerically reliable?** Half-width memory/Tensor Core throughput halves KV bandwidth and doubles `mma.sync` throughput, but 5-bit exponents overflow around `~65,520` (max finite `65,504`) and 10-bit significands can flip high-variance softmax argmax winners (`std=50`).
+6. **How does the runtime choose vectorized vs scalar kernels?** In production mode (`B×H ≥ 2`, `fp16-in16 d=32`), both `CudaBackend` and `deepcore_runner` check `((q | k | v) & 7) == 0`; misaligned pointers route to the non-experimental Stage 1G kernel via `SPLITK_PROD_FALLBACK` (never experimental scalar split-K).
+7. **What did Nsight Compute reveal that timing alone could not?** That Stage 1D's `long_scoreboard` stalls dropped `~90%` via 2-stage pipelining; that Stage 1E cut `1024³` DRAM reads `3.41×` while hitting a `159`-reg/`26.6 KB` occupancy ceiling; that `vec_h4_4k_sw8_w4` cut global load **requests** `71.86%` while reducing aligned **sectors** `7.07%`; and why `launch__local_mem_per_thread = n/a` must remain distinct from NVRTC `local_size_bytes = 0`.
 
-## What this project does not prove
+## Honest Boundaries (v0.1.0)
 
-- **Production cuBLAS parity across all shapes and dtypes:** Stage 1E adds a `128×64` CTA / `8×8` register-blocked kernel with `GROUP_M = 4` CTA swizzling (`M >= 512, N >= 256, K >= 256, grid_128x64 >= 32`) that closes the Stage 1D `1024³` warm-cache gap against `cuBLAS` (`470.59 µs` vs. `483.58 µs` NCU; `576.84 µs` vs. `592.79 µs` CUDA Graph) and leads several aligned/rectangular shapes (`512³`, `768×512×1024`, `512×384×768`). However, `cuBLAS` remains faster across non-power-of-two large primes/squares (`896³`, `1280³`, `997×331×773`, `1025×513×773`), shallow-`K` grids, Tensor Core FP16/BF16 regimes, and lower-register (`122` vs. `159` reg/thread) occupancy-sensitive shapes.
-- **Optimal dispatch or Tensor Core (`WMMA`) coverage:** `select_matmul_mode` uses the frozen Phase B Candidate B FP32 heuristic (`516eb079...` / file hash at freeze `0e8d0c91...`) plus conservative FP64 thresholds calibrated to the empirical oracle (`min(naive, tiled, tiled_reg)`). While the Phase B holdout evaluated Stage 1D (`0/20` `Exp 9` active), a post-Stage-1E integrated audit (`docs/STAGE1E_DISPATCHER_AUDIT.md`) confirmed `18/20` exact matches (`+0.25%` CUDA Graph regret; `6/6` exact on `Exp 9` shapes) on a fresh disjoint suite with Candidate B unchanged. FP16 Tensor Cores and split-K remain unimplemented.
-- **Training/autodiff, conv, or attention:** DeepCore is strictly inference-only with static shapes and rank-2 matmul; no convolution, attention, multi-GPU, or distributed execution.
-- **Hardware generality:** All GPU/CUDA Graph/Nsight Compute numbers are measured on a single `NVIDIA GeForce RTX 2050` (Ampere CC `8.6`, `16` SMs) under Windows 11 and do not establish portability of thresholds to datacenter GPUs.
+- **Not a general `cuBLAS` / Tensor Core GEMM replacement:** Custom GEMMs cover FP32/FP64 only (no GEMM `WMMA`/split-K). `cuBLAS` remains faster on large non-power-of-two/prime shapes, shallow-`K`, unaligned shapes, and FP16/BF16 Tensor Core GEMMs.
+- **Single-GPU evidence scope:** All GPU timing, CUDA Graph, and NCU numbers come from **`NVIDIA GeForce RTX 2050` (`sm_86`, 16 SMs)** under Windows 11. Split-K production routing is gated strictly to that exact profile.
+- **Remaining experimental decode paths:** `fp32 d=32 B×H=1` (scalar loads), `fp16 d=64 B×H=1` (serial `8.0 µs` merge at `s=64`), `fp16 d=32 B×H=1`, and `fp16 d=32` scalar split-K remain experimental (`production_enabled=False`).
+- **Deferred features:** Autograd/training, dynamic shapes, convolutions, multi-GPU, MSVC runner support, and non-editable wheel bundling of `cpp/deepcore_runner.cpp`. See [`LIMITATIONS.md`](LIMITATIONS.md).
 
-These boundaries are strengths in an interview when paired with a concrete next step; hiding them is not.
-
-## Highest-signal additions
-
-1. **Profile first:** capture baseline and fused kernels with Nsight Compute and explain memory traffic and launch overhead using actual metrics.
-2. **Broaden the oracle:** generate random valid DAGs, including shared nodes and broadcasting, rather than only linear chains.
-3. **Import a real model:** support a small fixed-shape ONNX graph and compare against ONNX Runtime.
-4. **Show host-side systems depth:** add a small C++ runtime if targeting a role that explicitly requires modern C++.
-5. **Publish reproducible evidence:** include device/driver/toolkit versions, raw JSON, plots generated from that JSON, and regressions as well as wins.
-
-## Primary references
+## Primary References
 
 - [NVIDIA CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/)
-- [NVIDIA Nsight Compute documentation](https://docs.nvidia.com/nsight-compute/)
-- [CuPy custom kernel and RawModule documentation](https://docs.cupy.dev/en/stable/user_guide/kernel.html)
-- [NVIDIA university recruiting](https://www.nvidia.com/en-us/about-nvidia/careers/university-recruiting/)
-- [NVIDIA external career site](https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite)
-
-Use the official posting for the target team as the final authority on education, language, and experience requirements.
+- [NVIDIA Nsight Compute Documentation](https://docs.nvidia.com/nsight-compute/)
+- [CuPy Custom Kernel & RawModule Documentation](https://docs.cupy.dev/en/stable/user_guide/kernel.html)

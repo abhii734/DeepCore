@@ -8,17 +8,17 @@ Stage 1F/1G/1H production kernels, `ATTENTION_CONFIG_REGISTRY`, `dispatch_attent
 
 ## 1. Architecture & Components Added
 
-1. **Split-K & stable merge emitters ([cuda_codegen.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/cuda_codegen.py)):** `emit_attention_decode_splitk_source(head_dim, *, fp16_io, num_warps=4, causal=False, has_causal_offset=False)` — separate from `generate_cuda_source()` so all Stage 1G frozen FP32 hashes stay bit-identical.
+1. **Split-K & stable merge emitters ([cuda_codegen.py](../src/deepcore/backends/cuda_codegen.py)):** `emit_attention_decode_splitk_source(head_dim, *, fp16_io, num_warps=4, causal=False, has_causal_offset=False)` — separate from `generate_cuda_source()` so all Stage 1G frozen FP32 hashes stay bit-identical.
    - Precision paths: **FP32 SIMT** (`fp16_io=False`) and **FP16 I/O with FP32 accumulation & FP32 merge workspace** (`fp16_io=True`). `TF32` and `FP16-in32` are intentionally excluded.
    - Pure register `Q` (no `sQ` padding), warp-strided streaming KV loop with **zero `__syncthreads()` inside the loop**, runtime-aligned `float4`/`float2` (FP32) or `uint2`/`uint` (FP16) loads with scalar fallbacks.
    - Explicit empty/all-masked partition state: `m_p = -inf, l_p = 0, O_p = 0`. Merge skips `l_p <= 0` so `exp(-inf - -inf)` never occurs; `l == 0` outputs `0.0`.
    - Explicit `NaN` propagation (`any_nan` guard) so FP16 overflow (`>= ~65,520`) surfaces as non-finite rather than silently becoming `0.0`.
    - Respects Stage 1I-3A `causal_offset`: omitted offset preserves local 0-based `valid_k = min(1, sk)`; explicit offset uses 64-bit `min(causal_offset + 1, sk)`.
-2. **Overflow-safe workspace metadata ([memory.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/memory.py)):**
+2. **Overflow-safe workspace metadata ([memory.py](../src/deepcore/memory.py)):**
    - `WorkspaceAllocation` and `plan_splitk_decode_workspace(owner_node_id, bh, num_splits, head_dim, *, alignment_bytes=256, max_bytes=INT32_MAX)`.
    - Always `DType.FLOAT32` (minimum raw size `4 * bh * num_splits * (d + 2)` bytes), 256-byte aligned disjoint `(po, pm, pl)` offsets, `0 B` for `bh == 0` or `num_splits == 1`, raises `OverflowError` on `int32` element or `max_bytes` overflow.
    - Attached optionally via `MemoryPlan.workspaces` without altering existing `plan_memory()` output.
-3. **Experimental registry & split selector ([attention_registry.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/attention_registry.py)):**
+3. **Experimental registry & split selector ([attention_registry.py](../src/deepcore/backends/attention_registry.py)):**
    - `DECODE_SPLITK_CONFIG_REGISTRY` (6 entries: `fp32` / `fp16_in16` × `d ∈ {32, 64, 128}`), **all `production_enabled = False`** (enforced in `__post_init__`).
    - `select_decode_splitk_plan(...)`: deterministic, device-aware (`target_ctas = target_ctas_per_sm * device_profile.sm_count`, capped by `valid_k // min_keys_per_split` and `supported_splits=(1,2,4,8,16)`), explicitly rejects `tf32` and `fp16_in32`.
 
@@ -37,7 +37,7 @@ Stage 1F/1G/1H production kernels, `ATTENTION_CONFIG_REGISTRY`, `dispatch_attent
 
 ## 2. Correctness Verification
 
-Suite: [test_decode_splitk.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/tests/test_decode_splitk.py) (vs FP64 NumPy oracle).
+Suite: [test_decode_splitk.py](../tests/test_decode_splitk.py) (vs FP64 NumPy oracle).
 
 - **`540` matrix runs (`d ∈ {32,64,128}` × `{fp32, fp16_in16}` × `18` shapes × `splits ∈ {1,2,4,8,16}`):** `0` unexpected failures, `0` local spills.
 - Covers `S_k = 0/1/5/17`, primes (`257, 521`), `causal_offset = None / 0 / mid / end / INT32_MAX`, `align = 1`, `[1e-4, 1e4]`, `1e-5` subnormals, `2e-8` FTZ, `65,518`, and `65,520` overflow (classified separately as expected non-finite output; `std=50` classified separately for FP16 high-variance rounding).
@@ -73,7 +73,7 @@ Uses the **un-tuned default** `select_decode_splitk_plan()` (`target_ctas_per_sm
 - `fp16_in16` matches scratch on all four `d=128` shapes (`61.1`, `44.9`, `84.7`, `160.7 µs`; `1.05×–1.14×` vs FP16 cuBLAS).
 - The **4 `fp16_in16` losses** (`d=32/64`) come directly from `select_decode_splitk_plan()`'s **conservative floor rounding (`<= desired`) and `min_keys_per_split=64`**, which selected half as many splits as Stage 1I-2's best (`s=4` vs `s=8`, `s=8` vs `s=16`, `s=2` vs `s=8`). This will be tuned cleanly with independent holdout validation in Stage 1I-3C/1I-4.
 
-Raw data (incl. `ev_splitk_prealloc_ms`, `ev_splitk_with_ws_alloc_ms`, `ev_baseline_ms`, and all unnormalized replay samples): [stage1i-splitk.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-splitk.json).
+Raw data (incl. `ev_splitk_prealloc_ms`, `ev_splitk_with_ws_alloc_ms`, `ev_baseline_ms`, and all unnormalized replay samples): [stage1i-splitk.json](../benchmarks/results/stage1i-splitk.json).
 
 ---
 

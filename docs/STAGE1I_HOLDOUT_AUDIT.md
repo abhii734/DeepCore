@@ -36,7 +36,7 @@ Verified identical before and after holdout execution (and again after `scripts/
 
 ## 2. Independent Holdout Manifest & Disjointness Proof
 
-Script: [validate_stage1i_holdout.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/validate_stage1i_holdout.py) · Manifest (created prior to timing): [stage1i-holdout-manifest.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-holdout-manifest.json) · Raw results: [stage1i-holdout-results.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-holdout-results.json) · Audit summary: [stage1i-holdout-audit.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-holdout-audit.json).
+Script: [validate_stage1i_holdout.py](../scripts/validate_stage1i_holdout.py) · Manifest (created prior to timing): [stage1i-holdout-manifest.json](../benchmarks/results/stage1i-holdout-manifest.json) · Raw results: [stage1i-holdout-results.json](../benchmarks/results/stage1i-holdout-results.json) · Audit summary: [stage1i-holdout-audit.json](../benchmarks/results/stage1i-holdout-audit.json).
 
 Seeds: `manifest_seed=20261240`, `data_seed=20261241`, `order_seed=20261242`, `bootstrap_seed=19040`, `bootstrap_resamples=5000`.
 
@@ -139,7 +139,7 @@ Stage 1I-4 JSON artifact SHA-256 digests (preserved unmodified):
 
 ## 5. Nsight Compute Diagnostic Profiles (`ncu` 2026.4.1, `--clock-control none --cache-control none`)
 
-Summary: [stage1i-holdout-ncu.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-holdout-ncu.json) · [stage1i-holdout-ncu.csv](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-holdout-ncu.csv) (all 6 raw `ncu_1i4_*.csv` files preserved under `benchmarks/results/`).
+Summary: [stage1i-holdout-ncu.json](../benchmarks/results/stage1i-holdout-ncu.json) · [stage1i-holdout-ncu.csv](../benchmarks/results/stage1i-holdout-ncu.csv) (all 6 raw `ncu_1i4_*.csv` files preserved under `benchmarks/results/`).
 
 | Target | Kernel | Grid / Block | Dur (µs) | `dram__throughput` | `dram__bytes_read` | `dram__bytes_write` | Regs / SMEM / NCU Local | Active Warps | Eligible/cyc | Issue Active | Stalls (`lsb`/`bar`/`mio`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |

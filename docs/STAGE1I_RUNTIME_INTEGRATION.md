@@ -8,7 +8,7 @@ Base branch: `stage-1i-decode-attention` (HEAD `040d9fcc10ee33f4f6cc0bd14d3f1ebf
 
 ## 1. Split-Selection Calibration (Stage 1I-3C-1)
 
-Script: [calibrate_stage1i_splits.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/calibrate_stage1i_splits.py) · Raw data: [stage1i-split-calibration.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-split-calibration.json).
+Script: [calibrate_stage1i_splits.py](../scripts/calibrate_stage1i_splits.py) · Raw data: [stage1i-split-calibration.json](../benchmarks/results/stage1i-split-calibration.json).
 
 Measured every `(family, shape, num_splits)` for `num_splits ∈ {1, 2, 4, 8, 16}` alongside matching-I/O cuBLAS on the 8 validated Stage 1I-3B `BENCH_SHAPES` (`40` randomized paired CUDA Graph blocks, `k_reps=20`, 5,000-resample bootstrap). No Stage 1I-4 holdout manifest was inspected or used.
 
@@ -46,13 +46,13 @@ Every one of the four Stage 1I-3B `fp16_in16` regressions turns into a statistic
 
 ## 2. Workspace, Runtime & Dispatch Design
 
-### `MemoryPlan` Workspace Integration ([memory.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/memory.py))
+### `MemoryPlan` Workspace Integration ([memory.py](../src/deepcore/memory.py))
 
 - `WorkspaceAllocation` adds `buffer_id: int = 0` (`-1` when `bh == 0` or `num_splits == 1`, zero bytes allocated).
 - Raw FP32 partial-state minimum remains `4 * bh * num_splits * (head_dim + 2)` bytes with 256-byte aligned, mutually disjoint `(offset_po_bytes, offset_pm_bytes, offset_pl_bytes)` regions and `int32`/byte-cap overflow checks.
 - `plan_memory(graph, *, node_workspaces=None)` preserves existing default behavior bit-for-bit when `node_workspaces` is omitted. When provided, each split-K node gets lifetime `birth = death = node_index` and shares dedicated workspace `buffer_id = 0` at peak aligned size (`MemoryPlan.workspace_buffer_sizes()`, `MemoryPlan.workspace_bytes`), completely disjoint from activation/input/output/constant tensor buffer namespaces.
 
-### Experimental Eligibility & Production Separation ([attention_registry.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/attention_registry.py))
+### Experimental Eligibility & Production Separation ([attention_registry.py](../src/deepcore/backends/attention_registry.py))
 
 - All 6 entries in `DECODE_SPLITK_CONFIG_REGISTRY` remain `production_enabled = False` and `holdout_validated = False`.
 - `is_decode_splitk_eligible(graph, node, device_profile=...)` restricts opt-in experimental routing strictly to:
@@ -62,7 +62,7 @@ Every one of the four Stage 1I-3B `fp16_in16` regressions turns into a statistic
   - Device CC and static SMEM limits satisfied.
 - `select_decode_splitk_plan(...)` now defaults to `target_ctas_per_sm=5, min_keys_per_split=32, rounding="ceil", max_splits=16`, with optional `forced_splits` for testing specific split counts. `select_decode_splitk_plan_for_node(...)` is shared by Python and C++20 export.
 
-### CUDA Codegen & Python Runtime ([cuda_codegen.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/cuda_codegen.py), [cuda.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/backends/cuda.py))
+### CUDA Codegen & Python Runtime ([cuda_codegen.py](../src/deepcore/backends/cuda_codegen.py), [cuda.py](../src/deepcore/backends/cuda.py))
 
 - `generate_cuda_source(..., splitk_plans=None)` emits zero changed characters when `splitk_plans` is omitted; when provided, emits unique prefixed partial+merge kernels per node and guards `_dc_dec_h2f` / `_dc_dec_f2h` helpers with `include_helpers` so multiple FP16 split-K nodes compile cleanly in one module.
 - `CudaBackend(..., enable_experimental_decode_splitk=False, decode_splitk_splits=None, workspace_pool=None)` defaults to `False` (zero change to production `compile_graph()` or `CudaBackend()`). When enabled:
@@ -71,7 +71,7 @@ Every one of the four Stage 1I-3B `fp16_in16` regressions turns into a statistic
   - Explicitly handles `num_splits == 1` (and `bh == 0`): allocates `0 B` workspace, does not resolve or launch the merge kernel, passes `np.uint64(0)` (`NULL`) for partial pointers, and writes direct output (including `sk == 0` zeros).
   - Preserves C-contiguity checks, FP32 accumulation and FP32 merge workspace for FP16-in16, and explicit `any_nan` propagation for FP16 overflow (`>= 65,520`).
 
-### C++20 Plan Exporter & Standalone Runner ([cpp_runner.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/src/deepcore/cpp_runner.py), [deepcore_runner.cpp](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/cpp/deepcore_runner.cpp))
+### C++20 Plan Exporter & Standalone Runner ([cpp_runner.py](../src/deepcore/cpp_runner.py), [deepcore_runner.cpp](../cpp/deepcore_runner.cpp))
 
 - Opt-in `enable_experimental_decode_splitk=False` and `decode_splitk_splits=None` parameters on `export_execution_plan` / `run_cpp_plan`; default exports emit zero `WORKSPACE` or `SPLITK_META` lines.
 - New `.dplan` directives:
@@ -85,7 +85,7 @@ Every one of the four Stage 1I-3B `fp16_in16` regressions turns into a statistic
 
 ## 3. Integrated Runtime Benchmark (`stage1i-runtime-integration.json`, 40 Paired Blocks)
 
-Script: [benchmark_stage1i_runtime.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/scripts/benchmark_stage1i_runtime.py) · Raw data: [stage1i-runtime-integration.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-runtime-integration.json).
+Script: [benchmark_stage1i_runtime.py](../scripts/benchmark_stage1i_runtime.py) · Raw data: [stage1i-runtime-integration.json](../benchmarks/results/stage1i-runtime-integration.json).
 
 Benchmarks `CudaBackend(..., enable_experimental_decode_splitk=True)` with `k_reps=20`, 40 randomized paired CUDA Graph blocks, and 5,000-resample bootstrap 95% CIs on `NVIDIA GeForce RTX 2050` (`sm_86`).
 
@@ -117,7 +117,7 @@ Benchmarks `CudaBackend(..., enable_experimental_decode_splitk=True)` with `k_re
 
 ## 4. Nsight Compute Verification (`ncu` 2026.4.1, `--clock-control none --cache-control none`)
 
-Combined summary: [stage1i-runtime-ncu.json](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-runtime-ncu.json) and [stage1i-runtime-ncu.csv](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/benchmarks/results/stage1i-runtime-ncu.csv) (all 7 raw per-target `ncu_*.csv` files preserved under `benchmarks/results/`).
+Combined summary: [stage1i-runtime-ncu.json](../benchmarks/results/stage1i-runtime-ncu.json) and [stage1i-runtime-ncu.csv](../benchmarks/results/stage1i-runtime-ncu.csv) (all 7 raw per-target `ncu_*.csv` files preserved under `benchmarks/results/`).
 
 | Target | Kernel | Grid / Block | Dur (µs) | `dram__throughput` | `dram__bytes_read` | `dram__bytes_write` | Regs / SMEM / NCU Local | `sm__warps_active` | Stalls (`lsb`/`bar`/`mio`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
@@ -149,7 +149,7 @@ Note: `ncu` reports `n/a` for `launch__local_mem_per_thread` under these flags; 
 - `pytest -m cuda --no-cov`: **`75 passed`**
 - `deepcore demo` & `deepcore demo --backend cuda`: `max_abs_error=0`, `correct=yes`
 
-New runtime/parity coverage in [test_decode_splitk.py](file:///c:/Users/visab/OneDrive/Documents/GitHub/DeepCore/tests/test_decode_splitk.py) verifies:
+New runtime/parity coverage in [test_decode_splitk.py](../tests/test_decode_splitk.py) verifies:
 - `540` matrix GPU correctness runs (`d ∈ {32,64,128}`, FP32/FP16-in16, `splits ∈ {1,2,4,8,16}`, empty/1-key/prime lengths, causal omitted/zero/positive/INT32_MAX offsets, misaligned pointers, dynamic range, subnormals, FTZ, `65,518`, and `65,520` overflow).
 - Synthetic merge edge cases (all-empty → exact `0.0`, single active `+80`, `-1000` vs `+20`).
 - Sequential multi-node `MemoryPlan` workspace sharing (`buffer_id=0`, `birth=death=node_index`, peak sizing, owner mismatch guards).
