@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "stage": "1I-4",
+  "production_enabled": false,
+  "holdout_validated_flag_changed": false,
+  "policy_modified": false,
+  "timestamp_utc": "2026-12-19T07:30:02Z",
+  "manifest_sha256": "3341dfe2e405400df973941b55c6d0577b5894ff3d5670ab11d02dca51be2057",
+  "results_sha256": "0a9cde622dea9cd675969f84cbb1cbee9fec9c27c051b5bf5ab9b14bbf89c076",
+  "fingerprints": {
+    "source_commit": "040d9fcc10ee33f4f6cc0bd14d3f1ebfa7ec4ef636a660e7396d7976bc2be834",
+    "stage1g_frozen_tag_commit": "46b3a74baa3e31cdab4183aac47bc58b06a9e444cbc28b92d15fb38165e0c639",
+    "working_tree_diff_sha256": "e6cae490c076392e54f69f9abeb5d1be9918fb1cd9d33a81f7ad2ce7fe904533",
+    "working_tree_diff_bytes": 123669,
+    "file_sha256": {
+      "src/deepcore/backends/attention_registry.py": "7f1181db56aa72766ee099fed35212cc4822201f25001f2fa12239b245fde2f4",
+      "src/deepcore/backends/cuda_codegen.py": "5fae78922df0411c81e476e487f4df7efe837cbe61e87f08b4611ae2c85f0d54",
+      "src/deepcore/backends/cuda.py": "bd37bc3a79857f7af0c7c0da908cd26d59ba2c0e7f2f01f16deda0d91aafc311",
+      "src/deepcore/memory.py": "593388cb63d8c8e0411bd879158ca90c18e06a27e0326f04d54ff330fdbe6e70",
+      "src/deepcore/cpp_runner.py": "154a820cab8c9a8e1999fd26847f942f64d49cd28016c707deeb29de833e0b1e",
+      "cpp/deepcore_runner.cpp": "04ced32af677753922f97c1995a48580e5fad97cf3d1171251a2939e6b402285",
+      "src/deepcore/ir.py": "140ce8a2b375bc6e073ffd049a32b781b505d91b801e24ecd9645f5c0fdc4c2c",
+      "src/deepcore/builder.py": "9553e68da8c8eeee6e5c3338d7e85bb13246463485d36f0a0f29df0bcf49b4ba",
+      "src/deepcore/evaluate.py": "db485042639490de54f3e2ca806e37faadd45363fa315eb3dae6983319ec1563",
+      "benchmarks/results/stage1i-splitk.json": "a691e3f10327646a34937454b8fb6a699abe6790eacd337150563b3708b60364",
+      "benchmarks/results/stage1i-split-calibration.json": "2448032a44d703961629059f31ec94090e03c30f57f1db171a975f9b68b21dc9",
+      "benchmarks/results/stage1i-runtime-integration.json": "1ef0203fcbb1e39750ee081b24be3a212cf3874b4e2bc02c607a1f420725142c",
+      "benchmarks/results/stage1i-runtime-ncu.json": "712dc471c421e49d0608c58480d1875d869d2c32523f8a5e7cd6678b8d9de9da"
+    },
+    "frozen_policy": {
+      "target_ctas_per_sm": 5,
+      "min_keys_per_split": 32,
+      "rounding": "ceil",
+      "max_splits": 16
+    },
+    "frozen_policy_sha256": "555eef01a7c84677d714b3f666d8ccd145656cbde6dd226661d1accc7ed224aa"
+  },
+  "disjointness_proof": {
+    "holdout_shape_count": 14,
+    "prior_bench_tuples": [
+      [
+        1,
+        4,
+        2048,
+        128
+      ],
+      [
+        1,
+        4,
+        4096,
+        128
+      ],
+      [
+        1,
+        5,
+        769,
+        64
+      ],
+      [
+        1,
+        8,
+        128,
+        64
+      ],
+      [
+        1,
+        9,
+        1291,
+        128
+      ],
+      [
+        2,
+        8,
+        512,
+        32
+      ],
+      [
+        2,
+        8,
+        1024,
+        64
+      ],
+      [
+        2,
+        8,
+        2048,
+        128
+      ]
+    ],
+    "prior_sk_lengths_excluded": [
+      0,
+      1,
+      5,
+      17,
+      33,
+      37,
+      64,
+      65,
+      97,
+      128,
+      129,
+      193,
+      256,
+      257,
+      512,
+      517,
+      521,
+      769,
+      1024,
+      1291,
+      2048,
+      4096,
+      4099
+    ],
+    "tuple_overlap_count": 0,
+    "sk_overlap_count": 0,
+    "verified_disjoint": true
+  },
+  "family_summary": {
+    "fp32_simt": {
+      "count": 14,
+      "vs_baseline": {
+        "wins": 14,
+        "ties": 0,
+        "losses": 0,
+        "geomean_speedup": 4.532399624244588,
+        "min_speedup": 1.9887660227731327,
+        "max_speedup": 16.741957266735977
+      },
+      "vs_cublas_matching_io": {
+        "wins": 13,
+        "ties": 0,
+        "losses": 1,
+        "geomean_speedup": 1.1727827361505647,
+        "min_speedup": 0.9417631962464224,
+        "max_speedup": 2.1985337049244094,
+        "non_wins": [
+          {
+            "shape": "ho_1x1x1x6143_d128_cv",
+            "splits": 16,
+            "ctas": 16,
+            "ratio_vs_cublas": 0.9417631962464224,
+            "delta_ci95_us": [
+              4.300796985626221,
+              4.9416035413742065
+            ],
+            "cand_us": 79.56479787826538,
+            "cublas_us": 74.93119835853577
+          }
+        ]
+      },
+      "correctness_failures": 0,
+      "cpp_parity_failures": 0,
+      "workspace_alloc_violations": 0
+    },
+    "fp16_in16": {
+      "count": 14,
+      "vs_baseline": {
+        "wins": 14,
+        "ties": 0,
+        "losses": 0,
+        "geomean_speedup": 3.8163465098210074,
+        "min_speedup": 1.8432736269050594,
+        "max_speedup": 13.114856687338815
+      },
+      "vs_cublas_matching_io": {
+        "wins": 12,
+        "ties": 0,
+        "losses": 2,
+        "geomean_speedup": 1.098018656209568,
+        "min_speedup": 0.5868711081612998,
+        "max_speedup": 1.5360526774755594,
+        "non_wins": [
+          {
+            "shape": "ho_3x4x1x1531_d32_nc",
+            "splits": 8,
+            "ctas": 96,
+            "ratio_vs_cublas": 0.9070002492470612,
+            "delta_ci95_us": [
+              3.1744003295898438,
+              3.683999180793762
+            ],
+            "cand_us": 37.98719942569733,
+            "cublas_us": 34.4543993473053
+          },
+          {
+            "shape": "ho_1x1x1x6143_d128_cv",
+            "splits": 16,
+            "ctas": 16,
+            "ratio_vs_cublas": 0.5868711081612998,
+            "delta_ci95_us": [
+              30.62240034341812,
+              31.284798681735992
+            ],
+            "cand_us": 74.92479979991913,
+            "cublas_us": 43.97120028734207
+          }
+        ]
+      },
+      "correctness_failures": 0,
+      "cpp_parity_failures": 0,
+      "workspace_alloc_violations": 0
+    }
+  },
+  "edge_unexpected_failures": 0,
+  "isolation_checks": {
+    "causal_omit_none_stays_stage1f": true,
+    "tf32_stays_stage1g": true,
+    "fp16_in32_stays_stage1g": true
+  },
+  "multi_node_reuse_ok": true,
+  "cross_graph_pool_ok": true,
+  "cross_graph_pool_allocs": [
+    1,
+    1,
+    0
+  ],
+  "cpp_negative_total": 8,
+  "cpp_negative_failures": 0
+}
