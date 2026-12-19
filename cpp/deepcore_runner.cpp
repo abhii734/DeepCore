@@ -535,10 +535,48 @@ void validate_plan_structure(const Plan& plan) {
       throw std::runtime_error(
           "Unsupported split-K head_dim " + std::to_string(sm.head_dim) + " for '" + sm.node_id + "'");
     }
-    if (sm.num_splits != 1 && sm.num_splits != 2 && sm.num_splits != 4 &&
-        sm.num_splits != 8 && sm.num_splits != 16) {
+    const bool is_bh1_fp32_cfg =
+        (sm.config_id == "decode_splitk_fp32_d32_w4_bh1_s32_exp" ||
+         sm.config_id == "decode_splitk_fp32_d64_w4_bh1_s32_exp" ||
+         sm.config_id == "decode_splitk_fp32_d128_w4_bh1_s32_exp");
+    const bool is_bh1_fp16_cfg =
+        (sm.config_id == "decode_splitk_fp16_in16_d32_w4_bh1_s64_exp" ||
+         sm.config_id == "decode_splitk_fp16_in16_d64_w4_bh1_s64_exp" ||
+         sm.config_id == "decode_splitk_fp16_in16_d128_w4_bh1_s64_exp");
+    const bool is_bh1_exp_cfg = is_bh1_fp32_cfg || is_bh1_fp16_cfg;
+    if (is_bh1_exp_cfg && sm.bh != 1) {
       throw std::runtime_error(
-          "Unsupported split-K num_splits " + std::to_string(sm.num_splits) + " for '" + sm.node_id + "'");
+          "Experimental single-head split-K config '" + sm.config_id +
+          "' requires bh == 1, got " + std::to_string(sm.bh));
+    }
+    if (is_bh1_fp32_cfg && !ok_fp32) {
+      throw std::runtime_error(
+          "Experimental FP32 bh=1 split-K config '" + sm.config_id +
+          "' requires ('fp32', 'float32')");
+    }
+    if (is_bh1_fp16_cfg && !ok_fp16) {
+      throw std::runtime_error(
+          "Experimental FP16 bh=1 split-K config '" + sm.config_id +
+          "' requires ('fp16', 'float16')");
+    }
+    if (is_bh1_exp_cfg) {
+      const std::string expected_d = "_d" + std::to_string(sm.head_dim) + "_";
+      if (sm.config_id.find(expected_d) == std::string::npos) {
+        throw std::runtime_error(
+            "Experimental bh=1 split-K config '" + sm.config_id +
+            "' does not match head_dim=" + std::to_string(sm.head_dim));
+      }
+    }
+    const bool base_split_ok =
+        (sm.num_splits == 1 || sm.num_splits == 2 || sm.num_splits == 4 ||
+         sm.num_splits == 8 || sm.num_splits == 16);
+    const bool split_32_ok = (sm.num_splits == 32 && sm.bh == 1 && is_bh1_exp_cfg);
+    const bool split_64_ok = (sm.num_splits == 64 && sm.bh == 1 && is_bh1_fp16_cfg);
+    if (!base_split_ok && !split_32_ok && !split_64_ok) {
+      throw std::runtime_error(
+          "Unsupported split-K num_splits " + std::to_string(sm.num_splits) +
+          " for config '" + sm.config_id + "' (bh=" + std::to_string(sm.bh) +
+          ") in '" + sm.node_id + "'");
     }
     if (sm.bh < 0 || sm.bh > 65535 || sm.sk < 0 || sm.valid_k < 0 || sm.valid_k > sm.sk) {
       throw std::runtime_error("Invalid split-K shape bounds in SPLITK_META for '" + sm.node_id + "'");

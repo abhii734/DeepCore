@@ -78,6 +78,7 @@ class CudaBackend:
                     node,
                     device_profile=self.device_profile,
                     forced_splits=decode_splitk_splits,
+                    experimental_bh1_long_context=enable_experimental_decode_splitk,
                     birth=index,
                     death=index,
                 )
