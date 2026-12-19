@@ -35,27 +35,31 @@ uv run python scripts/check.py --cuda
 | `tests/test_benchmark.py` | Warmup, repeat counts, synchronization, stats, JSON serialization. |
 | `tests/test_cli.py` | CLI subcommands (`demo`, `benchmark`, `gemm-benchmark`, `cuda-source`, `cpp-run`, `--version`). |
 
-Latest full hardware verification (commit `24b856a`, `NVIDIA GeForce RTX 2050`, Windows 11, Python `3.14.4`):
-- `ruff format` / `ruff check` / `ty check`: pass
-- `pytest`: **`195 passed`**, **`92.32%` branch coverage** (gate: `90%`)
-- `pytest -m cuda --no-cov`: **`79 passed`**
+Latest full hardware verification (release commit `b061d5d` / `v0.1.0`, `NVIDIA GeForce RTX 2050`, Windows 11, Python `3.14.4`):
+- `ruff format` / `ruff check` / `ty check`: pass (`84` files)
+- **Complete Python test run (`uv run pytest`):** **`196` total tests passed** (includes all `@pytest.mark.cuda` tests when CUDA/CuPy is installed), **`92.33%` measured Python branch coverage** (gate: `90%`).
+- **Separately repeated CUDA subset (`uv run pytest -m cuda --no-cov`):** **`79` CUDA-marked tests passed** — this is a **subset of the `196` total tests rerun independently**, not `79` additional unique tests.
 - `deepcore demo` & `deepcore demo --backend cuda`: `max_abs_error=0`, `correct=yes`
 
-*(Commit `028666a` subsequently updated only `scripts/exp_stage1i5_decode.py` for lint/type hygiene and was verified with `ruff check`, `ty check`, and `--help`.)*
+*(Subsequent CI commit `547b8a8` adjusted only `.github/workflows/tests.yml` for CPU-only `ty check`.)*
 
-## 3. Differential Oracles & Coverage Policy
+## 3. Differential Oracles & Coverage Scope
 
 - **CPU & general CUDA:** Compare against unoptimized `NumPyBackend` / `evaluate_graph` (`rtol=2e-5, atol=2e-5` elementwise/GEMM edge cases; `1e-4` large chains; `1e-10` FP64 GEMM).
 - **Attention & split-K FlashDecoding:** Compare against FP64 NumPy scaled dot-product attention (`2e-4` FP32 SIMT, `1e-3` TF32 / FP16-in32, `3e-3` FP16-in16). Never widen tolerances to hide a mismatch.
-- **Branch coverage:** `pytest` enforces `--cov-fail-under=90` with branch coverage enabled. `src/deepcore/backends/cuda.py` is excluded from CPU-only coverage because importing/running it requires CUDA hardware; its tests carry `@pytest.mark.cuda` and run via `uv run pytest -m cuda --no-cov`.
+- **What `92.33%` branch coverage measures — and what it excludes:**
+  - `pytest` enforces `--cov-fail-under=90` with branch coverage enabled across **measured Python modules only**.
+  - `src/deepcore/backends/cuda.py` is explicitly omitted (`[tool.coverage.run].omit`) because importing/running it requires CUDA hardware.
+  - The separate `pytest -m cuda --no-cov` rerun disables coverage collection.
+  - **`cpp/deepcore_runner.cpp` and generated CUDA kernels have no code-coverage measurement** (their behavior is checked via differential tests, parity tests, and executable-level negative tests).
 
-## 4. CI Matrix
+## 4. Local GPU/C++ Verification vs. Automated CPU-Only CI
 
-GitHub Actions (`.github/workflows/tests.yml`) runs on Ubuntu CPU for Python `3.11` and `3.13`:
+GitHub Actions (`.github/workflows/tests.yml`) runs **CPU-only** checks on Ubuntu for Python `3.11` and `3.13` (no `gpu` extra / no `cupy`):
 1. `uv sync`
 2. `uv run ruff format --check`
 3. `uv run ruff check`
-4. `uv run ty check`
-5. `uv run pytest`
+4. `uv run ty check --ignore import-not-found` *(ignores optional `cupy` absent in CPU-only CI; local GPU checks run strict `ty check`)*
+5. `uv run pytest` *(runs CPU tests and skips `@pytest.mark.cuda` tests cleanly when `cupy` is absent)*
 
-Note: Windows, Python `3.12`/`3.14`, live CUDA tests, and C++20 compilation are verified locally on GPU hardware rather than in GitHub Actions CPU CI.
+Automated CI does **not** run on Windows, Python `3.12`/`3.14`, live CUDA hardware, or C++20 compilation; those paths are verified locally on the RTX 2050 machine via `uv run python scripts/check.py --cuda`.
