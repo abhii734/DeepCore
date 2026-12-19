@@ -19,11 +19,13 @@ from .attention_registry import (
     is_decode_splitk_eligible,
     is_decode_splitk_promotion_eligible,
     select_decode_splitk_plan_for_node,
+    select_production_decode_splitk_plan_for_node,
 )
 from .cuda_codegen import (
     CUSTOM_KERNEL_OPS,
     cuda_kernel_name,
     generate_cuda_source,
+    is_splitk_fp16_d32_vec_plan,
     matmul_launch_dims,
     splitk_fallback_kernel_name,
     splitk_kernel_names,
@@ -81,16 +83,28 @@ class CudaBackend:
                 )[0]
             )
             if eligible:
-                self.decode_splitk_plans[node.id] = select_decode_splitk_plan_for_node(
-                    graph,
-                    node,
-                    device_profile=self.device_profile,
-                    forced_splits=decode_splitk_splits,
-                    experimental_bh1_long_context=enable_experimental_decode_splitk,
-                    experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
-                    birth=index,
-                    death=index,
-                )
+                if enable_experimental_decode_splitk:
+                    self.decode_splitk_plans[node.id] = select_decode_splitk_plan_for_node(
+                        graph,
+                        node,
+                        device_profile=self.device_profile,
+                        forced_splits=decode_splitk_splits,
+                        experimental_bh1_long_context=True,
+                        experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
+                        birth=index,
+                        death=index,
+                    )
+                else:
+                    self.decode_splitk_plans[node.id] = (
+                        select_production_decode_splitk_plan_for_node(
+                            graph,
+                            node,
+                            device_profile=self.device_profile,
+                            forced_splits=decode_splitk_splits,
+                            birth=index,
+                            death=index,
+                        )
+                    )
         # Dispatch production configs for all non-split-K ATTENTION nodes; opt-in
         # experimental split-K plans are tracked separately so production defaults stay untouched.
         self.attention_dispatches: dict[str, AttentionDispatchResult] = {
@@ -98,6 +112,17 @@ class CudaBackend:
             for node in graph.nodes
             if node.op is Op.ATTENTION and node.id not in self.decode_splitk_plans
         }
+        # In production mode, misaligned FP16 d=32 inputs must fall back to the
+        # non-experimental Stage 1G kernel rather than experimental scalar split-K.
+        self._prod_fallback_dispatches: dict[str, AttentionDispatchResult] = {}
+        if not enable_experimental_decode_splitk:
+            for node in graph.nodes:
+                if node.id in self.decode_splitk_plans and is_splitk_fp16_d32_vec_plan(
+                    self.decode_splitk_plans[node.id]
+                ):
+                    self._prod_fallback_dispatches[node.id] = dispatch_attention(
+                        graph, node, device_profile=self.device_profile
+                    )
         node_workspaces = (
             {nid: plan.workspace for nid, plan in self.decode_splitk_plans.items()}
             if self.decode_splitk_plans
@@ -109,11 +134,13 @@ class CudaBackend:
             matmul_mode=matmul_mode,
             device_profile=self.device_profile,
             splitk_plans=self.decode_splitk_plans or None,
+            prod_fallback_dispatches=self._prod_fallback_dispatches or None,
         )
         self._constants: dict[str, Any] = {}
         self._kernels: dict[str, Any] = {}
         self._splitk_kernels: dict[str, tuple[Any, Any | None]] = {}
         self._splitk_fallback_kernels: dict[str, Any | None] = {}
+        self._splitk_prod_fallback_kernels: dict[str, Any | None] = {}
         self._splitk_ws_views: dict[str, tuple[Any, Any, Any]] = {}
         self._workspace_pool: dict[int, Any] = {} if workspace_pool is None else workspace_pool
         self.workspace_alloc_count: int = 0
@@ -142,10 +169,17 @@ class CudaBackend:
                         else None
                     )
                     self._splitk_kernels[node.id] = (fn_part, fn_merge)
-                    fb_name = splitk_fallback_kernel_name(node.id, sk_plan)
-                    self._splitk_fallback_kernels[node.id] = (
-                        self._module.get_function(fb_name) if fb_name is not None else None
-                    )
+                    if node.id in self._prod_fallback_dispatches:
+                        self._splitk_fallback_kernels[node.id] = None
+                        self._splitk_prod_fallback_kernels[node.id] = self._module.get_function(
+                            cuda_kernel_name(node.id)
+                        )
+                    else:
+                        fb_name = splitk_fallback_kernel_name(node.id, sk_plan)
+                        self._splitk_fallback_kernels[node.id] = (
+                            self._module.get_function(fb_name) if fb_name is not None else None
+                        )
+                        self._splitk_prod_fallback_kernels[node.id] = None
                     self._kernels[node.id] = fn_part
                 else:
                     self._kernels[node.id] = self._module.get_function(cuda_kernel_name(node.id))
@@ -299,8 +333,44 @@ class CudaBackend:
                 if sk_plan.bh == 0:
                     return out
                 fn_part, fn_merge = self._splitk_kernels[node.id]
+                fn_prod_fb = self._splitk_prod_fallback_kernels.get(node.id)
                 fn_fallback = self._splitk_fallback_kernels.get(node.id)
-                if fn_fallback is not None:
+                if fn_prod_fb is not None:
+                    aligned_u2 = ((int(q.data.ptr) | int(k.data.ptr) | int(v.data.ptr)) & 7) == 0
+                    if not aligned_u2:
+                        dispatch = self._prod_fallback_dispatches[node.id]
+                        if dispatch.grid[0] == 0 or dispatch.grid[1] == 0:
+                            return out
+                        if dispatch.sk == 0:
+                            out.fill(0)
+                            return out
+                        if dispatch.causal_offset is None:
+                            fb_args: tuple[Any, ...] = (
+                                q,
+                                k,
+                                v,
+                                out,
+                                np.int32(dispatch.bh),
+                                np.int32(dispatch.sq),
+                                np.int32(dispatch.sk),
+                                np.int32(dispatch.scale_bits),
+                            )
+                        else:
+                            fb_args = (
+                                q,
+                                k,
+                                v,
+                                out,
+                                np.int32(dispatch.bh),
+                                np.int32(dispatch.sq),
+                                np.int32(dispatch.sk),
+                                np.int32(dispatch.scale_bits),
+                                np.int32(dispatch.causal_offset),
+                            )
+                        fn_prod_fb(dispatch.grid, dispatch.block, fb_args)
+                        return out
+                    launch_part = fn_part
+                elif fn_fallback is not None:
                     aligned_u2 = ((int(q.data.ptr) | int(k.data.ptr) | int(v.data.ptr)) & 7) == 0
                     launch_part = fn_part if aligned_u2 else fn_fallback
                 else:

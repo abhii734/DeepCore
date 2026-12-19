@@ -22,10 +22,12 @@ from .backends.attention_registry import (
     is_decode_splitk_eligible,
     is_decode_splitk_promotion_eligible,
     select_decode_splitk_plan_for_node,
+    select_production_decode_splitk_plan_for_node,
 )
 from .backends.cuda_codegen import (
     cuda_kernel_name,
     generate_cuda_source,
+    is_splitk_fp16_d32_vec_plan,
     matmul_launch_dims,
     splitk_fallback_kernel_name,
     splitk_kernel_names,
@@ -59,6 +61,7 @@ def _op_launch_spec(
     matmul_mode: str = "tiled",
     attention_dispatch: AttentionDispatchResult | None = None,
     splitk_plan: DecodeSplitKPlan | None = None,
+    prod_fallback_dispatch: AttentionDispatchResult | None = None,
     ws_by_node: Mapping[str, Any] | None = None,
 ) -> str:
     out_buf_id = memory_plan.assignments[node.id].buffer_id
@@ -156,8 +159,17 @@ def _op_launch_spec(
                 f"{ws_id} {off_po} {off_pm} {off_pl} {cfg.static_smem_bytes} "
                 f"{cfg.min_compute_capability} {cfg.target_arch} {m_name} {m_gx} {m_bx}\n"
             )
-            fb_name = splitk_fallback_kernel_name(node.id, splitk_plan)
-            fb_line = f"SPLITK_FALLBACK {node.id} {fb_name}\n" if fb_name is not None else ""
+            if prod_fallback_dispatch is not None:
+                fb_cfg = prod_fallback_dispatch.config
+                fb_line = (
+                    f"SPLITK_PROD_FALLBACK {node.id} {kernel_name} "
+                    f"{prod_fallback_dispatch.grid[0]} {prod_fallback_dispatch.grid[1]} "
+                    f"{prod_fallback_dispatch.block[0]} {prod_fallback_dispatch.block[1]} "
+                    f"{fb_cfg.static_smem_bytes} {fb_cfg.min_compute_capability}\n"
+                )
+            else:
+                fb_name = splitk_fallback_kernel_name(node.id, splitk_plan)
+                fb_line = f"SPLITK_FALLBACK {node.id} {fb_name}\n" if fb_name is not None else ""
             return (
                 meta_line
                 + fb_line
@@ -220,16 +232,26 @@ def export_execution_plan(
             else is_decode_splitk_promotion_eligible(graph, node, device_profile=device_profile)[0]
         )
         if eligible:
-            splitk_plans[node.id] = select_decode_splitk_plan_for_node(
-                graph,
-                node,
-                device_profile=device_profile,
-                forced_splits=decode_splitk_splits,
-                experimental_bh1_long_context=enable_experimental_decode_splitk,
-                experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
-                birth=index,
-                death=index,
-            )
+            if enable_experimental_decode_splitk:
+                splitk_plans[node.id] = select_decode_splitk_plan_for_node(
+                    graph,
+                    node,
+                    device_profile=device_profile,
+                    forced_splits=decode_splitk_splits,
+                    experimental_bh1_long_context=True,
+                    experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
+                    birth=index,
+                    death=index,
+                )
+            else:
+                splitk_plans[node.id] = select_production_decode_splitk_plan_for_node(
+                    graph,
+                    node,
+                    device_profile=device_profile,
+                    forced_splits=decode_splitk_splits,
+                    birth=index,
+                    death=index,
+                )
     node_workspaces = (
         {nid: plan.workspace for nid, plan in splitk_plans.items()} if splitk_plans else None
     )
@@ -240,6 +262,13 @@ def export_execution_plan(
         for node in graph.nodes
         if node.op is Op.ATTENTION and node.id not in splitk_plans
     }
+    prod_fallback_dispatches: dict[str, AttentionDispatchResult] = {}
+    if not enable_experimental_decode_splitk:
+        for node in graph.nodes:
+            if node.id in splitk_plans and is_splitk_fp16_d32_vec_plan(splitk_plans[node.id]):
+                prod_fallback_dispatches[node.id] = dispatch_attention(
+                    graph, node, device_profile=device_profile
+                )
 
     cu_path = dest / "kernels.cu"
     cu_path.write_text(
@@ -248,6 +277,7 @@ def export_execution_plan(
             matmul_mode=matmul_mode,
             device_profile=device_profile,
             splitk_plans=splitk_plans or None,
+            prod_fallback_dispatches=prod_fallback_dispatches or None,
         ),
         encoding="utf-8",
     )
@@ -294,6 +324,7 @@ def export_execution_plan(
                 matmul_mode=matmul_mode,
                 attention_dispatch=attention_dispatches.get(node.id),
                 splitk_plan=splitk_plans.get(node.id),
+                prod_fallback_dispatch=prod_fallback_dispatches.get(node.id),
                 ws_by_node=ws_by_node,
             )
         )

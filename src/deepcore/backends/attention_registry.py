@@ -1629,6 +1629,47 @@ def is_decode_splitk_promotion_eligible(
     if causal and causal_offset is None:
         return False, "causal_missing_explicit_offset"
 
+    # Stage 1I-6 promoted Candidate A single-head (B*H=1) configs:
+    # fp32 d=64 (32 splits), fp32 d=128 (32 splits), fp16_in16 d=128 (64 splits).
+    # fp32 d=32 bh=1 stays on Stage 1I-4 s=16; fp16 d=32/64 bh=1 remain excluded.
+    if bh == 1:
+        bh1_matches = [
+            cfg
+            for cfg in DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY
+            if cfg.precision == precision_str and cfg.io_dtype == io_dtype_str and cfg.head_dim == d
+        ]
+        if (
+            bh1_matches
+            and bh1_matches[0].production_enabled
+            and bh1_matches[0].holdout_validated
+            and bh1_matches[0].config_id in PROMOTED_STAGE1I6_BH1_CONFIG_IDS
+        ):
+            cfg_bh1 = bh1_matches[0]
+            if cfg_bh1.accum_dtype != "float32" or cfg_bh1.workspace_dtype != "float32":
+                return False, "non_fp32_accum_or_workspace"
+            if device_profile.compute_capability < cfg_bh1.min_compute_capability:
+                return False, f"device_cc_below_min({device_profile.compute_capability})"
+            if cfg_bh1.static_smem_bytes > device_profile.max_static_smem_per_block:
+                return False, f"smem_exceeds_limit({cfg_bh1.static_smem_bytes})"
+            cap = 32 if precision_str == "fp32" else 64
+            return True, f"eligible({cfg_bh1.config_id});stage1i6_rtx2050_bh1_max_splits_{cap}"
+
+    # Stage 1I-6 promoted Candidate B: fp16_in16 d=32 vectorized sw8 for B*H>=2.
+    # Runtime alignment check requires 8B-aligned Q/K/V; misaligned pointers fall back
+    # to the non-experimental Stage 1G kernel (never experimental scalar split-K).
+    if precision_str == "fp16" and io_dtype_str == "float16" and d == 32 and bh >= 2:
+        cfg_vec = DECODE_SPLITK_FP16_D32_VEC_CONFIG
+        if cfg_vec.production_enabled and cfg_vec.holdout_validated:
+            if cfg_vec.accum_dtype != "float32" or cfg_vec.workspace_dtype != "float32":
+                return False, "non_fp32_accum_or_workspace"
+            if device_profile.compute_capability < cfg_vec.min_compute_capability:
+                return False, f"device_cc_below_min({device_profile.compute_capability})"
+            if cfg_vec.static_smem_bytes > device_profile.max_static_smem_per_block:
+                return False, f"smem_exceeds_limit({cfg_vec.static_smem_bytes})"
+            return True, (
+                f"eligible({cfg_vec.config_id});stage1i6_rtx2050_aligned_8b_only_else_stage1g"
+            )
+
     matches = [
         cfg
         for cfg in DECODE_SPLITK_CONFIG_REGISTRY
@@ -1671,6 +1712,21 @@ _STAGE1I5_EVIDENCE: tuple[str, ...] = (
     "benchmarks/results/stage1i5-inv-a-results.json",
     "benchmarks/results/stage1i5-ncu.json",
 )
+_STAGE1I5C_PROMOTED_EVIDENCE: tuple[str, ...] = (
+    *_STAGE1I5_EVIDENCE,
+    "docs/STAGE1I5C_HOLDOUT_AUDIT.md",
+    "benchmarks/results/stage1i5c-manifest.json",
+    "benchmarks/results/stage1i5c-results.json",
+    "benchmarks/results/stage1i5c-audit.json",
+    "benchmarks/results/stage1i5c-ncu.json",
+)
+PROMOTED_STAGE1I6_BH1_CONFIG_IDS: frozenset[str] = frozenset(
+    {
+        "decode_splitk_fp32_d64_w4_bh1_s32_exp",
+        "decode_splitk_fp32_d128_w4_bh1_s32_exp",
+        "decode_splitk_fp16_in16_d128_w4_bh1_s64_exp",
+    }
+)
 
 DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
     DecodeSplitKConfig(
@@ -1712,12 +1768,12 @@ DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
         local_bytes=0,
         target_arch="sm_86",
         tolerance=FP32_SIMT_TOLERANCE,
-        evidence_artifacts=_STAGE1I5_EVIDENCE,
+        evidence_artifacts=_STAGE1I5C_PROMOTED_EVIDENCE,
         implemented=True,
         correctness_validated=True,
         performance_measured=True,
-        holdout_validated=False,
-        production_enabled=False,
+        holdout_validated=True,
+        production_enabled=True,
     ),
     DecodeSplitKConfig(
         config_id="decode_splitk_fp32_d128_w4_bh1_s32_exp",
@@ -1735,12 +1791,12 @@ DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
         local_bytes=0,
         target_arch="sm_86",
         tolerance=FP32_SIMT_TOLERANCE,
-        evidence_artifacts=_STAGE1I5_EVIDENCE,
+        evidence_artifacts=_STAGE1I5C_PROMOTED_EVIDENCE,
         implemented=True,
         correctness_validated=True,
         performance_measured=True,
-        holdout_validated=False,
-        production_enabled=False,
+        holdout_validated=True,
+        production_enabled=True,
     ),
     DecodeSplitKConfig(
         config_id="decode_splitk_fp16_in16_d32_w4_bh1_s64_exp",
@@ -1804,12 +1860,12 @@ DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
         local_bytes=0,
         target_arch="sm_86",
         tolerance=FP16_IN16_TC_TOLERANCE,
-        evidence_artifacts=_STAGE1I5_EVIDENCE,
+        evidence_artifacts=_STAGE1I5C_PROMOTED_EVIDENCE,
         implemented=True,
         correctness_validated=True,
         performance_measured=True,
-        holdout_validated=False,
-        production_enabled=False,
+        holdout_validated=True,
+        production_enabled=True,
     ),
 )
 
@@ -1937,17 +1993,19 @@ def select_experimental_bh1_decode_splitk_plan(
         causal_offset=causal_offset,
         reason=reason,
         device_profile=device_profile,
-        arch_performance_validated=False,
+        arch_performance_validated=(
+            cfg.production_enabled and is_validated_rtx2050_decode_profile(device_profile)
+        ),
         scale_bits=resolved_scale_bits,
     )
 
 
 # ---------------------------------------------------------------------------
-# Stage 1I-5B: Experimental FP16-in16 d=32 Vectorized Sub-Warp Kernel Entry
-# Strictly separate from DECODE_SPLITK_CONFIG_REGISTRY, Candidate A, and
-# production routing. Remains holdout_validated=False, production_enabled=False.
-# Uses uint2 (8B/lane, 4 keys/warp, subwarp=8) with runtime alignment guard
-# falling back to the existing scalar FP16-in16 d=32 kernel.
+# Stage 1I-5B / 1I-6: FP16-in16 d=32 Vectorized Sub-Warp Kernel Entry
+# Strictly separate from DECODE_SPLITK_CONFIG_REGISTRY and Candidate A.
+# Promoted in Stage 1I-6 for B*H>=2 on exact RTX 2050 (sm_86, 16 SMs) with
+# 8-byte-aligned Q/K/V pointers only; misaligned production inputs fall back
+# to the non-experimental Stage 1G kernel (never experimental scalar split-K).
 # ---------------------------------------------------------------------------
 
 DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID = "decode_splitk_fp16_in16_d32_vec_h4_4k_sw8_w4_exp"
@@ -1972,12 +2030,18 @@ DECODE_SPLITK_FP16_D32_VEC_CONFIG = DecodeSplitKConfig(
         "docs/STAGE1I5_LONG_CONTEXT_OPTIMIZATION.md",
         "benchmarks/results/stage1i5-inv-b-results.json",
         "benchmarks/results/stage1i5-ncu.json",
+        "docs/STAGE1I5B_VECTOR_LOADS.md",
+        "docs/STAGE1I5C_HOLDOUT_AUDIT.md",
+        "benchmarks/results/stage1i5c-manifest.json",
+        "benchmarks/results/stage1i5c-results.json",
+        "benchmarks/results/stage1i5c-audit.json",
+        "benchmarks/results/stage1i5c-ncu.json",
     ),
     implemented=True,
     correctness_validated=True,
     performance_measured=True,
-    holdout_validated=False,
-    production_enabled=False,
+    holdout_validated=True,
+    production_enabled=True,
 )
 
 DECODE_SPLITK_VEC_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
@@ -2091,6 +2155,94 @@ def select_experimental_fp16_d32_vec_plan(
         causal_offset=causal_offset,
         reason=reason,
         device_profile=device_profile,
-        arch_performance_validated=False,
+        arch_performance_validated=(
+            cfg.production_enabled and is_validated_rtx2050_decode_profile(device_profile)
+        ),
         scale_bits=resolved_scale_bits,
+    )
+
+
+def select_production_decode_splitk_plan_for_node(
+    graph: Any,
+    node: Any,
+    *,
+    device_profile: DeviceProfile | None = None,
+    forced_splits: int | None = None,
+    birth: int = 0,
+    death: int = 0,
+) -> DecodeSplitKPlan:
+    """Select the production split-K plan for a node approved by Stage 1I-4 / Stage 1I-6.
+
+    Routes strictly:
+    - ``bh == 1`` with ``(fp32, d=64/128)`` -> ``bh1_s32_exp`` (max 32 splits)
+    - ``bh == 1`` with ``(fp16_in16, d=128)`` -> ``bh1_s64_exp`` (max 64 splits)
+    - ``bh >= 2`` with ``(fp16_in16, d=32)`` -> ``vec_h4_4k_sw8_w4`` (aligned 8B Q/K/V only;
+      runtime falls back to non-experimental Stage 1G when misaligned)
+    - All other eligible nodes -> unchanged Stage 1I-4 ``select_decode_splitk_plan``.
+    """
+
+    import struct
+
+    q_type = graph.node(node.inputs[0]).output_type
+    k_type = graph.node(node.inputs[1]).output_type
+    b, h, sq, d = q_type.shape
+    if sq != 1:
+        raise ValueError(f"Split-K FlashDecoding requires sq == 1, got sq={sq}")
+    bh = b * h
+    sk = k_type.shape[2]
+    io_dtype_str = q_type.dtype.value
+    default_prec = "fp16" if io_dtype_str == "float16" else "fp32"
+    precision_str = str(node.attrs.get("precision", default_prec))
+    causal = bool(node.attrs.get("causal", False))
+    causal_offset = node.attrs.get("causal_offset")
+    scale_attr = node.attrs.get("scale")
+    scale_float = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
+    scale_bits = struct.unpack("<i", struct.pack("<f", scale_float))[0]
+
+    if bh == 1 and (precision_str, io_dtype_str, d) in {
+        ("fp32", "float32", 64),
+        ("fp32", "float32", 128),
+        ("fp16", "float16", 128),
+    }:
+        return select_experimental_bh1_decode_splitk_plan(
+            sk,
+            d,
+            precision=precision_str,
+            io_dtype=io_dtype_str,
+            causal=causal,
+            causal_offset=causal_offset,
+            scale_bits=scale_bits,
+            device_profile=device_profile,
+            forced_splits=forced_splits,
+            owner_node_id=node.id,
+            birth=birth,
+            death=death,
+        )
+    if bh >= 2 and (precision_str, io_dtype_str, d) == ("fp16", "float16", 32):
+        return select_experimental_fp16_d32_vec_plan(
+            bh,
+            sk,
+            causal=causal,
+            causal_offset=causal_offset,
+            scale_bits=scale_bits,
+            device_profile=device_profile,
+            forced_splits=forced_splits,
+            owner_node_id=node.id,
+            birth=birth,
+            death=death,
+        )
+    return select_decode_splitk_plan(
+        bh,
+        sk,
+        d,
+        precision=precision_str,
+        io_dtype=io_dtype_str,
+        causal=causal,
+        causal_offset=causal_offset,
+        scale_bits=scale_bits,
+        device_profile=device_profile,
+        forced_splits=forced_splits,
+        owner_node_id=node.id,
+        birth=birth,
+        death=death,
     )

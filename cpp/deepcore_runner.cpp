@@ -304,6 +304,16 @@ struct OutputSpec {
   std::string path;
 };
 
+struct SplitKProdFallbackSpec {
+  std::string kernel_name;
+  unsigned int grid_x = 0;
+  unsigned int grid_y = 0;
+  unsigned int block_x = 0;
+  unsigned int block_y = 0;
+  int static_smem_bytes = 0;
+  int min_cc = 0;
+};
+
 struct Plan {
   std::string cuda_source_path;
   std::vector<BufferSpec> buffers;
@@ -313,6 +323,7 @@ struct Plan {
   std::unordered_map<std::string, OpMetaSpec> op_meta;
   std::unordered_map<std::string, SplitKMetaSpec> splitk_meta;
   std::unordered_map<std::string, std::string> splitk_fallback;
+  std::unordered_map<std::string, SplitKProdFallbackSpec> splitk_prod_fallback;
   std::vector<OpSpec> ops;
   std::vector<OutputSpec> outputs;
 };
@@ -563,15 +574,41 @@ void validate_plan_structure(const Plan& plan) {
             "Experimental vectorized d=32 split-K config '" + sm.config_id +
             "' requires bh != 1 (Candidate A owns bh == 1)");
       }
-      auto fbit = plan.splitk_fallback.find(sm.node_id);
-      if (fbit == plan.splitk_fallback.end() || !is_valid_identifier(fbit->second)) {
+      const bool has_exp_fb = plan.splitk_fallback.count(sm.node_id) > 0;
+      const bool has_prod_fb = plan.splitk_prod_fallback.count(sm.node_id) > 0;
+      if (has_exp_fb && has_prod_fb) {
+        throw std::runtime_error(
+            "OP '" + sm.node_id +
+            "' cannot carry both SPLITK_FALLBACK and SPLITK_PROD_FALLBACK");
+      }
+      if (!has_exp_fb && !has_prod_fb) {
         throw std::runtime_error(
             "Experimental vectorized d=32 split-K config '" + sm.config_id +
-            "' requires a valid SPLITK_FALLBACK directive for '" + sm.node_id + "'");
+            "' requires SPLITK_FALLBACK or SPLITK_PROD_FALLBACK for '" + sm.node_id + "'");
+      }
+      if (has_exp_fb && !is_valid_identifier(plan.splitk_fallback.at(sm.node_id))) {
+        throw std::runtime_error(
+            "Invalid SPLITK_FALLBACK kernel identifier for '" + sm.node_id + "'");
+      }
+      if (has_prod_fb) {
+        const SplitKProdFallbackSpec& pfb = plan.splitk_prod_fallback.at(sm.node_id);
+        if (!is_valid_identifier(pfb.kernel_name) || pfb.min_cc < 80 || pfb.min_cc > 999 ||
+            pfb.static_smem_bytes < 0 || pfb.block_x != 128u || pfb.block_y != 1u) {
+          throw std::runtime_error(
+              "Invalid SPLITK_PROD_FALLBACK specification for '" + sm.node_id + "'");
+        }
+        if (sm.bh > 0 && (pfb.grid_x != 1u || pfb.grid_y != static_cast<unsigned int>(sm.bh))) {
+          throw std::runtime_error(
+              "SPLITK_PROD_FALLBACK grid mismatch for '" + sm.node_id + "'");
+        }
       }
     } else if (plan.splitk_fallback.count(sm.node_id)) {
       throw std::runtime_error(
           "SPLITK_FALLBACK is only valid for vectorized d=32 config, not '" +
+          sm.config_id + "' on '" + sm.node_id + "'");
+    } else if (plan.splitk_prod_fallback.count(sm.node_id)) {
+      throw std::runtime_error(
+          "SPLITK_PROD_FALLBACK is only valid for vectorized d=32 config, not '" +
           sm.config_id + "' on '" + sm.node_id + "'");
     }
     if (is_bh1_exp_cfg && sm.bh != 1) {
@@ -779,6 +816,18 @@ void validate_plan_structure(const Plan& plan) {
           "Invalid fallback kernel identifier in SPLITK_FALLBACK for '" + kv.first + "'");
     }
   }
+  for (const auto& kv : plan.splitk_prod_fallback) {
+    auto oit = ops_by_id.find(kv.first);
+    if (oit == ops_by_id.end()) {
+      throw std::runtime_error(
+          "Orphan SPLITK_PROD_FALLBACK references unknown OP '" + kv.first + "'");
+    }
+    if (oit->second->kind != "attention_splitk" || plan.splitk_meta.count(kv.first) == 0) {
+      throw std::runtime_error(
+          "SPLITK_PROD_FALLBACK for '" + kv.first +
+          "' requires an attention_splitk OP with SPLITK_META");
+    }
+  }
 
   for (const auto& op : plan.ops) {
     if (op.kind == "attention_splitk" && plan.splitk_meta.count(op.node_id) == 0) {
@@ -864,6 +913,31 @@ Plan parse_plan(const std::string& plan_path) {
         throw std::runtime_error("Duplicate SPLITK_FALLBACK record for node '" + node_id + "'");
       }
       plan.splitk_fallback[node_id] = std::move(fb_kernel);
+    } else if (tag == "SPLITK_PROD_FALLBACK") {
+      std::string node_id;
+      SplitKProdFallbackSpec pfb{};
+      std::int64_t gx = -1, gy = -1, bx = -1, by = -1, smem = -1, min_cc = -1;
+      if (!(iss >> node_id >> pfb.kernel_name >> gx >> gy >> bx >> by >> smem >> min_cc) ||
+          gx < 0 || gy < 0 || bx < 0 || by < 0 || smem < 0 || min_cc < 0 ||
+          gx > 2147483647LL || gy > 65535LL || bx > 1024LL || by > 1024LL) {
+        throw std::runtime_error("Malformed SPLITK_PROD_FALLBACK record: " + line);
+      }
+      std::string extra;
+      if (iss >> extra) {
+        throw std::runtime_error(
+            "Unexpected trailing token in SPLITK_PROD_FALLBACK record: " + extra);
+      }
+      if (plan.splitk_prod_fallback.count(node_id)) {
+        throw std::runtime_error(
+            "Duplicate SPLITK_PROD_FALLBACK record for node '" + node_id + "'");
+      }
+      pfb.grid_x = static_cast<unsigned int>(gx);
+      pfb.grid_y = static_cast<unsigned int>(gy);
+      pfb.block_x = static_cast<unsigned int>(bx);
+      pfb.block_y = static_cast<unsigned int>(by);
+      pfb.static_smem_bytes = static_cast<int>(smem);
+      pfb.min_cc = static_cast<int>(min_cc);
+      plan.splitk_prod_fallback[node_id] = std::move(pfb);
     } else if (tag == "CONSTANT") {
       TensorBlobSpec c{};
       std::int64_t nbytes = -1;
@@ -1049,6 +1123,24 @@ int main(int argc, char** argv) {
               std::to_string(max_static_smem) + " B");
         }
       }
+      auto pfbit = plan.splitk_prod_fallback.find(op.node_id);
+      if (pfbit != plan.splitk_prod_fallback.end()) {
+        const SplitKProdFallbackSpec& pfb = pfbit->second;
+        if (device_cc < pfb.min_cc) {
+          throw std::runtime_error(
+              "SPLITK_PROD_FALLBACK '" + pfb.kernel_name + "' requires CC >= " +
+              std::to_string(pfb.min_cc) + ", got " + std::to_string(device_cc));
+        }
+        if (pfb.static_smem_bytes > max_static_smem) {
+          throw std::runtime_error(
+              "SPLITK_PROD_FALLBACK '" + pfb.kernel_name + "' requires " +
+              std::to_string(pfb.static_smem_bytes) + " B static SMEM, exceeding limit " +
+              std::to_string(max_static_smem) + " B");
+        }
+        if (pfb.min_cc >= 80) {
+          needs_sm80 = true;
+        }
+      }
     }
 
     std::vector<const char*> compile_opts = {"--std=c++11"};
@@ -1108,6 +1200,15 @@ int main(int argc, char** argv) {
         if (functions.find(fbname) == functions.end()) {
           CUfunction fbfn = nullptr;
           check_cu(api.cuModuleGetFunction(&fbfn, module, fbname.c_str()), "cuModuleGetFunction(fallback)");
+          functions[fbname] = fbfn;
+        }
+      }
+      auto pfbit = plan.splitk_prod_fallback.find(op.node_id);
+      if (pfbit != plan.splitk_prod_fallback.end()) {
+        const std::string& fbname = pfbit->second.kernel_name;
+        if (functions.find(fbname) == functions.end()) {
+          CUfunction fbfn = nullptr;
+          check_cu(api.cuModuleGetFunction(&fbfn, module, fbname.c_str()), "cuModuleGetFunction(prod_fallback)");
           functions[fbname] = fbfn;
         }
       }
@@ -1192,6 +1293,31 @@ int main(int argc, char** argv) {
           params.reserve(ptrs.size() + scalars.size());
           for (auto& p : ptrs) params.push_back(&p);
           for (auto& s : scalars) params.push_back(&s);
+          auto pfbit = plan.splitk_prod_fallback.find(op.node_id);
+          if (pfbit != plan.splitk_prod_fallback.end() && sm.bh > 0 && sm.sk > 0) {
+            const bool aligned_u2 = (((ptrs[0] | ptrs[1] | ptrs[2]) & 7ull) == 0ull);
+            if (!aligned_u2) {
+              const SplitKProdFallbackSpec& pfb = pfbit->second;
+              CUfunction pffn = functions.at(pfb.kernel_name);
+              int fb_bh = static_cast<int>(sm.bh);
+              int fb_sq = 1;
+              int fb_sk = static_cast<int>(sm.sk);
+              int fb_scale_bits = op.scalar_args[2];
+              int fb_offset = static_cast<int>(sm.causal_offset);
+              std::vector<void*> fb_params = {
+                  &ptrs[0], &ptrs[1], &ptrs[2], &out_ptr,
+                  &fb_bh, &fb_sq, &fb_sk, &fb_scale_bits};
+              if (sm.has_causal_offset) {
+                fb_params.push_back(&fb_offset);
+              }
+              check_cu(
+                  api.cuLaunchKernel(
+                      pffn, pfb.grid_x, pfb.grid_y, 1, pfb.block_x, pfb.block_y, 1,
+                      0, nullptr, fb_params.data(), nullptr),
+                  "cuLaunchKernel(splitk_prod_fallback)");
+              continue;
+            }
+          }
           auto fbit = plan.splitk_fallback.find(op.node_id);
           if (fbit != plan.splitk_fallback.end() && sm.bh > 0) {
             const bool aligned_u2 = (((ptrs[0] | ptrs[1] | ptrs[2]) & 7ull) == 0ull);

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 
 from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
 from .attention_registry import (
+    AttentionDispatchResult,
     AttentionKernelConfig,
     DecodeSplitKPlan,
     DeviceProfile,
@@ -2048,6 +2049,7 @@ def generate_cuda_source(
     matmul_mode: str = "cublas",
     device_profile: DeviceProfile | None = None,
     splitk_plans: Mapping[str, DecodeSplitKPlan] | None = None,
+    prod_fallback_dispatches: Mapping[str, AttentionDispatchResult] | None = None,
 ) -> str:
     """Generate CUDA C++ kernels for fused elementwise, reduction, and optional GEMM ops."""
 
@@ -2079,7 +2081,11 @@ def generate_cuda_source(
         lines.extend(_emit_attention_helpers())
     if any(
         node.op is Op.ATTENTION
-        and (not splitk_plans or node.id not in splitk_plans)
+        and (
+            not splitk_plans
+            or node.id not in splitk_plans
+            or (prod_fallback_dispatches is not None and node.id in prod_fallback_dispatches)
+        )
         and attention_precision(graph, node) in {"tf32", "fp16"}
         for node in kernel_nodes
     ):
@@ -2099,6 +2105,9 @@ def generate_cuda_source(
                 sk_plan = splitk_plans[node.id]
                 fp16_io = sk_plan.config.io_dtype == "float16"
                 if is_splitk_fp16_d32_vec_plan(sk_plan):
+                    has_prod_fb = (
+                        prod_fallback_dispatches is not None and node.id in prod_fallback_dispatches
+                    )
                     src, _vpname, _spname, _mname = (
                         emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source(
                             num_warps=sk_plan.config.num_warps,
@@ -2106,9 +2115,16 @@ def generate_cuda_source(
                             has_causal_offset=sk_plan.causal_offset is not None,
                             kernel_prefix=cuda_kernel_name(node.id),
                             include_helpers=not emitted_splitk_fp16_helpers,
+                            include_scalar_fallback=not has_prod_fb,
                         )
                     )
                     emitted_splitk_fp16_helpers = True
+                    lines.append(src)
+                    if has_prod_fb:
+                        # Non-experimental Stage 1G kernel for misaligned production pointers.
+                        lines.extend(
+                            _emit_attention_kernel(graph, node, device_profile=device_profile)
+                        )
                 else:
                     src, _pname, _mname = emit_attention_decode_splitk_source(
                         sk_plan.config.head_dim,
@@ -2121,7 +2137,7 @@ def generate_cuda_source(
                     )
                     if fp16_io:
                         emitted_splitk_fp16_helpers = True
-                lines.append(src)
+                    lines.append(src)
             else:
                 lines.extend(_emit_attention_kernel(graph, node, device_profile=device_profile))
         elif node.op is Op.MATMUL:
@@ -2615,6 +2631,7 @@ def emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source(
     has_causal_offset: bool = False,
     kernel_prefix: str = "deepcore_decode",
     include_helpers: bool = True,
+    include_scalar_fallback: bool = True,
 ) -> tuple[str, str, str, str]:
     """Emit experimental Stage 1I-5B FP16-in16 ``d=32`` ``vec_h4_4k_sw8_w4`` kernel.
 
@@ -2821,4 +2838,15 @@ extern "C" __global__ void {vec_part_name}(
   }}
 }}
 """
+    if not include_scalar_fallback:
+        part_marker = f'extern "C" __global__ void {scalar_part_name}('
+        merge_marker = f'extern "C" __global__ void {merge_name}('
+        helpers_only = scalar_src.split(part_marker, 1)[0]
+        merge_only = merge_marker + scalar_src.split(merge_marker, 1)[1]
+        return (
+            helpers_only + "\n" + vec_src + "\n" + merge_only,
+            vec_part_name,
+            scalar_part_name,
+            merge_name,
+        )
     return scalar_src + "\n" + vec_src, vec_part_name, scalar_part_name, merge_name
