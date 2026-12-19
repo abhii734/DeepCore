@@ -14,11 +14,20 @@ from typing import Any
 
 import numpy as np
 
-from .backends.attention_registry import AttentionDispatchResult, DeviceProfile, dispatch_attention
+from .backends.attention_registry import (
+    AttentionDispatchResult,
+    DecodeSplitKPlan,
+    DeviceProfile,
+    dispatch_attention,
+    is_decode_splitk_eligible,
+    is_decode_splitk_promotion_eligible,
+    select_decode_splitk_plan_for_node,
+)
 from .backends.cuda_codegen import (
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
+    splitk_kernel_names,
 )
 from .evaluate import constant_array, normalize_numpy_inputs
 from .ir import Graph, Op
@@ -37,6 +46,8 @@ class CppRunResult:
     ops_executed: int
     cpp_cuda_events_median_ms: float
     stdout: str
+    workspaces_allocated: int = 0
+    workspace_bytes: int = 0
 
 
 def _op_launch_spec(
@@ -46,6 +57,8 @@ def _op_launch_spec(
     *,
     matmul_mode: str = "tiled",
     attention_dispatch: AttentionDispatchResult | None = None,
+    splitk_plan: DecodeSplitKPlan | None = None,
+    ws_by_node: Mapping[str, Any] | None = None,
 ) -> str:
     out_buf_id = memory_plan.assignments[node.id].buffer_id
     kernel_name = cuda_kernel_name(node.id)
@@ -109,10 +122,51 @@ def _op_launch_spec(
             f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
         )
     if node.op is Op.ATTENTION:
+        if splitk_plan is not None:
+            part_name, merge_name = splitk_kernel_names(node.id, splitk_plan)
+            cfg = splitk_plan.config
+            ws = ws_by_node[node.id] if ws_by_node is not None else splitk_plan.workspace
+            grid_x, grid_y = splitk_plan.grid_partial
+            block_x, block_y = splitk_plan.block_partial
+            scalars = [
+                splitk_plan.bh,
+                splitk_plan.sk,
+                splitk_plan.scale_bits,
+                splitk_plan.num_splits,
+            ]
+            has_off = 1 if splitk_plan.causal_offset is not None else 0
+            off_val = splitk_plan.causal_offset if splitk_plan.causal_offset is not None else -1
+            if has_off:
+                assert splitk_plan.causal_offset is not None
+                scalars.append(splitk_plan.causal_offset)
+            use_merge = splitk_plan.num_splits > 1 and splitk_plan.bh > 0
+            ws_id = ws.buffer_id if use_merge else -1
+            off_po = ws.offset_po_bytes if use_merge else 0
+            off_pm = ws.offset_pm_bytes if use_merge else 0
+            off_pl = ws.offset_pl_bytes if use_merge else 0
+            m_name = merge_name if use_merge else "none"
+            m_gx = splitk_plan.grid_merge[0] if use_merge else 0
+            m_bx = splitk_plan.block_merge[0] if use_merge else 0
+            in_ids = list(node.inputs)
+            meta_line = (
+                f"SPLITK_META {node.id} {cfg.config_id} {cfg.precision} {cfg.io_dtype} "
+                f"{splitk_plan.num_splits} {splitk_plan.bh} {splitk_plan.sk} {cfg.head_dim} "
+                f"{splitk_plan.valid_k} {1 if splitk_plan.causal else 0} {has_off} {off_val} "
+                f"{ws_id} {off_po} {off_pm} {off_pl} {cfg.static_smem_bytes} "
+                f"{cfg.min_compute_capability} {cfg.target_arch} {m_name} {m_gx} {m_bx}\n"
+            )
+            return (
+                meta_line
+                + f"OP {node.id} attention_splitk {part_name} {grid_x} {grid_y} {block_x} {block_y} "
+                f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+                f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+            )
         res = dispatch_attention(graph, node) if attention_dispatch is None else attention_dispatch
         grid_x, grid_y = res.grid
         block_x, block_y = res.block
         scalars = [res.bh, res.sq, res.sk, res.scale_bits]
+        if res.causal_offset is not None:
+            scalars.append(res.causal_offset)
         in_ids = list(node.inputs)
         cfg = res.config
         meta_line = (
@@ -139,6 +193,8 @@ def export_execution_plan(
     *,
     matmul_mode: str = "tiled",
     device_profile: DeviceProfile | None = None,
+    enable_experimental_decode_splitk: bool = False,
+    decode_splitk_splits: int | None = None,
 ) -> Path:
     """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
 
@@ -147,16 +203,41 @@ def export_execution_plan(
     dest = Path(destination)
     dest.mkdir(parents=True, exist_ok=True)
     normalized = normalize_numpy_inputs(graph, inputs)
-    memory_plan = plan_memory(graph)
+    splitk_plans: dict[str, DecodeSplitKPlan] = {}
+    for index, node in enumerate(graph.nodes):
+        eligible = (
+            is_decode_splitk_eligible(graph, node, device_profile=device_profile)
+            if enable_experimental_decode_splitk
+            else is_decode_splitk_promotion_eligible(graph, node, device_profile=device_profile)[0]
+        )
+        if eligible:
+            splitk_plans[node.id] = select_decode_splitk_plan_for_node(
+                graph,
+                node,
+                device_profile=device_profile,
+                forced_splits=decode_splitk_splits,
+                birth=index,
+                death=index,
+            )
+    node_workspaces = (
+        {nid: plan.workspace for nid, plan in splitk_plans.items()} if splitk_plans else None
+    )
+    memory_plan = plan_memory(graph, node_workspaces=node_workspaces)
+    ws_by_node = {ws.owner_node_id: ws for ws in memory_plan.workspaces}
     attention_dispatches = {
         node.id: dispatch_attention(graph, node, device_profile=device_profile)
         for node in graph.nodes
-        if node.op is Op.ATTENTION
+        if node.op is Op.ATTENTION and node.id not in splitk_plans
     }
 
     cu_path = dest / "kernels.cu"
     cu_path.write_text(
-        generate_cuda_source(graph, matmul_mode=matmul_mode, device_profile=device_profile),
+        generate_cuda_source(
+            graph,
+            matmul_mode=matmul_mode,
+            device_profile=device_profile,
+            splitk_plans=splitk_plans or None,
+        ),
         encoding="utf-8",
     )
 
@@ -167,6 +248,17 @@ def export_execution_plan(
         unique_buffers[alloc.buffer_id] = alloc.nbytes
     for buffer_id in sorted(unique_buffers):
         lines.append(f"BUFFER {buffer_id} {unique_buffers[buffer_id]}")
+
+    ws_sizes = memory_plan.workspace_buffer_sizes()
+    ws_aligns = memory_plan.workspace_buffer_alignments()
+    ws_raw: dict[int, int] = {}
+    for ws in memory_plan.workspaces:
+        if ws.aligned_bytes > 0 and ws.buffer_id >= 0:
+            ws_raw[ws.buffer_id] = max(ws_raw.get(ws.buffer_id, 0), ws.raw_bytes)
+    for ws_id, aligned_bytes in ws_sizes.items():
+        lines.append(
+            f"WORKSPACE {ws_id} float32 {aligned_bytes} {ws_raw[ws_id]} {ws_aligns[ws_id]}"
+        )
 
     for node in graph.nodes:
         if node.op is Op.CONSTANT:
@@ -190,6 +282,8 @@ def export_execution_plan(
                 memory_plan,
                 matmul_mode=matmul_mode,
                 attention_dispatch=attention_dispatches.get(node.id),
+                splitk_plan=splitk_plans.get(node.id),
+                ws_by_node=ws_by_node,
             )
         )
 
@@ -318,10 +412,21 @@ def run_cpp_plan(
     warmup: int = 10,
     repeat: int = 50,
     build_dir: str | os.PathLike[str] = _DEFAULT_BUILD_DIR,
+    device_profile: DeviceProfile | None = None,
+    enable_experimental_decode_splitk: bool = False,
+    decode_splitk_splits: int | None = None,
 ) -> CppRunResult:
     """Compile and execute a DeepCore graph via the standalone C++20 CUDA/NVRTC runner."""
 
-    plan_path = export_execution_plan(graph, inputs, work_dir, matmul_mode=matmul_mode)
+    plan_path = export_execution_plan(
+        graph,
+        inputs,
+        work_dir,
+        matmul_mode=matmul_mode,
+        device_profile=device_profile,
+        enable_experimental_decode_splitk=enable_experimental_decode_splitk,
+        decode_splitk_splits=decode_splitk_splits,
+    )
     binary = build_cpp_runner(build_dir=build_dir)
     nvrtc_path = find_nvrtc_library()
     cmd = [str(binary), str(plan_path), "--warmup", str(warmup), "--repeat", str(repeat)]
@@ -358,4 +463,6 @@ def run_cpp_plan(
         ops_executed=int(parsed["ops_executed"]),
         cpp_cuda_events_median_ms=float(parsed["cpp_cuda_events_median_ms"]),
         stdout=proc.stdout,
+        workspaces_allocated=int(parsed.get("workspaces_allocated", "0")),
+        workspace_bytes=int(parsed.get("workspace_bytes", "0")),
     )

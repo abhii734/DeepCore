@@ -519,3 +519,102 @@ def test_cpp_runner_executable_rejects_tampered_meta_and_limits(tmp_path):
         assert proc.returncode != 0, f"Expected failure for tampered plan {name}, got 0"
         combined = proc.stdout + "\n" + proc.stderr
         assert expected_substr in combined, f"[{name}] expected {expected_substr!r} in:\n{combined}"
+
+
+@pytest.mark.cuda
+def test_cpp_runner_causal_offset_parity_and_rejection(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
+    if find_cxx_compiler() is None or find_nvrtc_library() is None:
+        pytest.skip("C++20 compiler or NVRTC shared library unavailable")
+
+    import subprocess
+
+    from deepcore.cpp_runner import build_cpp_runner, export_execution_plan
+
+    rng = np.random.default_rng(20261225)
+    # Omitted offset preserves 4-scalar OP contract; explicit offset emits 5-scalar OP contract.
+    gb_omit = GraphBuilder()
+    g_omit = gb_omit.build(
+        gb_omit.attention(
+            gb_omit.input("q", (1, 2, 1, 64)),
+            gb_omit.input("k", (1, 2, 97, 64)),
+            gb_omit.input("v", (1, 2, 97, 64)),
+            causal=True,
+            name="attn",
+        )
+    )
+    inputs_dec = {
+        "q": rng.normal(0.0, 0.5, (1, 2, 1, 64)).astype(np.float32),
+        "k": rng.normal(0.0, 0.5, (1, 2, 97, 64)).astype(np.float32),
+        "v": rng.normal(0.0, 0.5, (1, 2, 97, 64)).astype(np.float32),
+    }
+    plan_omit = export_execution_plan(g_omit, inputs_dec, tmp_path / "omit")
+    op_omit = next(
+        ln for ln in plan_omit.read_text(encoding="utf-8").splitlines() if ln.startswith("OP attn ")
+    )
+    assert op_omit.split()[9] == "4"
+
+    for tag, q_shape, k_shape, offset in [
+        ("zero", (1, 2, 1, 64), (1, 2, 97, 64), 0),
+        ("kv_decode", (1, 2, 1, 64), (1, 2, 97, 64), 96),
+        ("chunked", (1, 2, 5, 64), (1, 2, 49, 64), 20),
+    ]:
+        gb = GraphBuilder()
+        g = gb.build(
+            gb.attention(
+                gb.input("q", q_shape),
+                gb.input("k", k_shape),
+                gb.input("v", k_shape),
+                causal=True,
+                causal_offset=offset,
+                name="attn",
+            )
+        )
+        in_data = {
+            "q": rng.normal(0.0, 0.5, q_shape).astype(np.float32),
+            "k": rng.normal(0.0, 0.5, k_shape).astype(np.float32),
+            "v": rng.normal(0.0, 0.5, k_shape).astype(np.float32),
+        }
+        exp = evaluate_graph(g, in_data)["attn"]
+        work = tmp_path / f"off_{tag}"
+        res = run_cpp_plan(g, in_data, work, warmup=1, repeat=3)
+        op_line = next(
+            ln
+            for ln in (work / "plan.dplan").read_text(encoding="utf-8").splitlines()
+            if ln.startswith("OP attn ")
+        )
+        parts = op_line.split()
+        assert parts[9] == "5"
+        assert parts[15] == str(offset)
+        np.testing.assert_allclose(res.outputs["attn"], exp, rtol=2e-4, atol=2e-4)
+
+    # Tampered negative / overflow causal_offset rejected independently by deepcore_runner.exe.
+    exe = build_cpp_runner()
+    nvrtc = find_nvrtc_library()
+    assert nvrtc is not None
+    chunk_lines = (tmp_path / "off_chunked" / "plan.dplan").read_text(encoding="utf-8").splitlines()
+    op_idx = next(i for i, ln in enumerate(chunk_lines) if ln.startswith("OP attn "))
+    for bad_name, bad_val, expect in [
+        ("neg_offset", "-1", "causal_offset out of range"),
+        ("i32_overflow", "2147483645", "overflows int32"),
+        ("parse_overflow", "2147483648", "out-of-range OP scalar"),
+    ]:
+        bad_lines = list(chunk_lines)
+        parts = bad_lines[op_idx].split()
+        parts[15] = bad_val
+        bad_lines[op_idx] = " ".join(parts)
+        bp = tmp_path / f"bad_{bad_name}.dplan"
+        bp.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+        proc = subprocess.run(
+            [str(exe), str(bp), "--nvrtc", str(nvrtc), "--warmup", "0", "--repeat", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert expect in (proc.stdout + "\n" + proc.stderr)

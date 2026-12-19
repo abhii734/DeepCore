@@ -191,11 +191,14 @@ class GraphBuilder:
         value: str,
         *,
         causal: bool = False,
+        causal_offset: int | None = None,
         scale: float | None = None,
         precision: str | None = None,
         name: str | None = None,
     ) -> str:
         attrs: dict[str, Any] = {"causal": causal}
+        if causal_offset is not None:
+            attrs["causal_offset"] = causal_offset
         if scale is not None:
             attrs["scale"] = float(scale)
         if precision is not None:

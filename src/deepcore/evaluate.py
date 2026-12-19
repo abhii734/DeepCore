@@ -131,6 +131,8 @@ def evaluate_node(
             zeros = np.zeros(node.output_type.shape, dtype=q.dtype)
             return _copy_into(zeros, out)
         causal = bool(node.attrs.get("causal", False))
+        raw_offset = node.attrs.get("causal_offset")
+        eff_offset = 0 if raw_offset is None else int(raw_offset)
         scale_attr = node.attrs.get("scale")
         scale_val = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
         q64 = q.astype(np.float64)
@@ -138,7 +140,7 @@ def evaluate_node(
         v64 = v.astype(np.float64)
         scores = np.matmul(q64, np.swapaxes(k64, -1, -2)) * scale_val
         if causal:
-            q_idx = np.arange(sq, dtype=np.int64)[:, None]
+            q_idx = np.arange(sq, dtype=np.int64)[:, None] + np.int64(eff_offset)
             k_idx = np.arange(sk, dtype=np.int64)[None, :]
             valid_mask = k_idx <= q_idx
             masked = np.where(valid_mask, scores, -np.inf)

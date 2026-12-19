@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
 from .attention_registry import (
     AttentionKernelConfig,
+    DecodeSplitKPlan,
     DeviceProfile,
     dispatch_attention,
     get_production_attention_config,
@@ -450,11 +452,34 @@ def _emit_attention_tc_helpers() -> list[str]:
     ]
 
 
+def _attn_max_k_valid_expr(*, has_offset: bool) -> str:
+    if not has_offset:
+        return "(q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0"
+    return (
+        "static_cast<int>((q_max_row >= 0) ? ((((static_cast<long long>(q_max_row) + "
+        "static_cast<long long>(causal_offset) + 1LL) < static_cast<long long>(sk)) ? "
+        "(static_cast<long long>(q_max_row) + static_cast<long long>(causal_offset) + 1LL) : "
+        "static_cast<long long>(sk))) : 0LL)"
+    )
+
+
+def _attn_causal_mask_expr(gj_var: str, gq_var: str, *, causal: bool, has_offset: bool) -> str:
+    if not causal:
+        return "true"
+    if not has_offset:
+        return f"{gj_var} <= {gq_var}"
+    return (
+        f"(static_cast<long long>({gj_var}) <= "
+        f"(static_cast<long long>({gq_var}) + static_cast<long long>(causal_offset)))"
+    )
+
+
 def _emit_attention_tf32_kernel(
     kernel_name: str,
     d: int,
     *,
     causal: bool,
+    causal_offset: int | None = None,
     config: AttentionKernelConfig | None = None,
 ) -> list[str]:
     if config is None:
@@ -499,10 +524,12 @@ def _emit_attention_tf32_kernel(
         "          make_uint4(_attn_f2tf32(vv.x), _attn_f2tf32(vv.y), _attn_f2tf32(vv.z), _attn_f2tf32(vv.w));",
         "    }",
     ]
+    has_offset = causal_offset is not None
+    sig_extra = ", int causal_offset" if has_offset else ""
     causal_limit_lines = (
         [
             f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
-            "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+            f"  const int max_k_valid = {_attn_max_k_valid_expr(has_offset=has_offset)};",
             f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
         ]
         if causal
@@ -511,7 +538,7 @@ def _emit_attention_tf32_kernel(
     lines = [
         f'extern "C" __global__ void {kernel_name}(',
         "    const float* Q, const float* K, const float* V, float* O,",
-        "    int bh, int sq, int sk, int scale_bits) {",
+        f"    int bh, int sq, int sk, int scale_bits{sig_extra}) {{",
         f"  __align__(16) __shared__ unsigned int smem[{total_words}];",
         "  unsigned int* sQ = smem;",
         f"  unsigned int* sK = smem + {sk_off};",
@@ -621,10 +648,10 @@ def _emit_attention_tf32_kernel(
         "      const int c1_j = nt * 8 + t * 2 + 1;",
         "      const int gj0 = k_start + c0_j;",
         "      const int gj1 = k_start + c1_j;",
-        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
-        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
-        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
-        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq1', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq1', causal=causal, has_offset=has_offset)});",
         "      any0 = any0 || v0_0 || v0_1;",
         "      any1 = any1 || v1_0 || v1_1;",
         "      s0[nt * 2 + 0] = v0_0 ? (s0[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
@@ -647,10 +674,10 @@ def _emit_attention_tf32_kernel(
         "      const int c1_j = nt * 8 + t * 2 + 1;",
         "      const int gj0 = k_start + c0_j;",
         "      const int gj1 = k_start + c1_j;",
-        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
-        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
-        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
-        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq1', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq1', causal=causal, has_offset=has_offset)});",
         "      const float sv00 = s0[nt * 2 + 0];",
         "      const float sv01 = s0[nt * 2 + 1];",
         "      const float sv10 = s1[nt * 2 + 0];",
@@ -747,6 +774,7 @@ def _emit_attention_fp16_kernel(
     *,
     causal: bool,
     fp16_io: bool,
+    causal_offset: int | None = None,
     config: AttentionKernelConfig | None = None,
 ) -> list[str]:
     if config is None:
@@ -905,10 +933,12 @@ def _emit_attention_fp16_kernel(
             "    }",
         ]
 
+    has_offset = causal_offset is not None
+    sig_extra = ", int causal_offset" if has_offset else ""
     causal_limit_lines = (
         [
             f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
-            "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+            f"  const int max_k_valid = {_attn_max_k_valid_expr(has_offset=has_offset)};",
             f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
         ]
         if causal
@@ -917,7 +947,7 @@ def _emit_attention_fp16_kernel(
     lines = [
         f'extern "C" __global__ void {kernel_name}(',
         f"    {in_ptr} Q, {in_ptr} K, {in_ptr} V, {out_ptr} O,",
-        "    int bh, int sq, int sk, int scale_bits) {",
+        f"    int bh, int sq, int sk, int scale_bits{sig_extra}) {{",
         f"  __align__(16) __shared__ unsigned int smem[{total_u32}];",
         "  unsigned int* sQ_u32 = smem;",
         f"  unsigned int* sK_u32 = smem + {sk_off_u32};",
@@ -1002,10 +1032,10 @@ def _emit_attention_fp16_kernel(
         "      const int c1_j = nt * 8 + t * 2 + 1;",
         "      const int gj0 = k_start + c0_j;",
         "      const int gj1 = k_start + c1_j;",
-        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
-        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
-        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
-        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq1', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq1', causal=causal, has_offset=has_offset)});",
         "      any0 = any0 || v0_0 || v0_1;",
         "      any1 = any1 || v1_0 || v1_1;",
         "      s0[nt * 2 + 0] = v0_0 ? (s0[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
@@ -1028,10 +1058,10 @@ def _emit_attention_fp16_kernel(
         "      const int c1_j = nt * 8 + t * 2 + 1;",
         "      const int gj0 = k_start + c0_j;",
         "      const int gj1 = k_start + c1_j;",
-        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
-        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
-        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
-        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq0', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq1', causal=causal, has_offset=has_offset)});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq1', causal=causal, has_offset=has_offset)});",
         "      const float sv00 = s0[nt * 2 + 0];",
         "      const float sv01 = s0[nt * 2 + 1];",
         "      const float sv10 = s1[nt * 2 + 0];",
@@ -1112,14 +1142,22 @@ def _emit_attention_kernel(
     cfg = res.config
     d = cfg.head_dim
     causal = res.causal
+    causal_offset = res.causal_offset
     if res.precision == "tf32":
-        return _emit_attention_tf32_kernel(cuda_kernel_name(node.id), d, causal=causal, config=cfg)
+        return _emit_attention_tf32_kernel(
+            cuda_kernel_name(node.id),
+            d,
+            causal=causal,
+            causal_offset=causal_offset,
+            config=cfg,
+        )
     if res.precision == "fp16":
         return _emit_attention_fp16_kernel(
             cuda_kernel_name(node.id),
             d,
             causal=causal,
             fp16_io=(res.io_dtype == "float16"),
+            causal_offset=causal_offset,
             config=cfg,
         )
     br, bc, num_warps, use_swizzle = (cfg.br, cfg.bc, cfg.num_warps, cfg.use_xor_swizzle)
@@ -1132,11 +1170,13 @@ def _emit_attention_kernel(
     kv_floats_max = max(d * k_cols, bc * d_pad)
     q_f4_total = (br * d) // 4
     kv_f4_total = (bc * d) // 4
+    has_offset = causal_offset is not None
+    sig_extra = ", int causal_offset" if has_offset else ""
 
     lines = [
         f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
         "    const float* Q, const float* K, const float* V, float* O,",
-        "    int bh, int sq, int sk, int scale_bits) {",
+        f"    int bh, int sq, int sk, int scale_bits{sig_extra}) {{",
         "  const int bh_idx = blockIdx.y;",
         f"  const int q_start = blockIdx.x * {br};",
         "  const int tid = threadIdx.x;",
@@ -1224,7 +1264,7 @@ def _emit_attention_kernel(
         lines.extend(
             [
                 f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
-                "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+                f"  const int max_k_valid = {_attn_max_k_valid_expr(has_offset=has_offset)};",
                 f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
             ]
         )
@@ -1314,7 +1354,7 @@ def _emit_attention_kernel(
                 "    #pragma unroll",
                 f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
                 f"      const int gq = q_start + warp_id * {rows_per_warp} + r;",
-                f"      const bool key_valid = (gq < sq) && (lane < tile_k) && ({'gj <= gq' if causal else 'true'});",
+                f"      const bool key_valid = (gq < sq) && (lane < tile_k) && ({_attn_causal_mask_expr('gj', 'gq', causal=causal, has_offset=has_offset)});",
                 "      const float s_val = key_valid ? (s_acc[r] * scale) : __int_as_float(0xff800000);",
                 "      const float any_valid = _attn_warp_sum_all(key_valid ? 1.0f : 0.0f);",
                 "      has_valid_arr[r] = any_valid > 0.0f;",
@@ -1399,8 +1439,8 @@ def _emit_attention_kernel(
                 "    #pragma unroll",
                 f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
                 "      const int gq = q_start + qr_base + r;",
-                f"      const bool v0 = (gq < sq) && (jc0 < tile_k) && ({'gj0 <= gq' if causal else 'true'});",
-                f"      const bool v1 = (gq < sq) && (jc1 < tile_k) && ({'gj1 <= gq' if causal else 'true'});",
+                f"      const bool v0 = (gq < sq) && (jc0 < tile_k) && ({_attn_causal_mask_expr('gj0', 'gq', causal=causal, has_offset=has_offset)});",
+                f"      const bool v1 = (gq < sq) && (jc1 < tile_k) && ({_attn_causal_mask_expr('gj1', 'gq', causal=causal, has_offset=has_offset)});",
                 "      const float sv0 = v0 ? (s0_acc[r] * scale) : __int_as_float(0xff800000);",
                 "      const float sv1 = v1 ? (s1_acc[r] * scale) : __int_as_float(0xff800000);",
                 "      const float any_valid = _attn_warp_sum_all((v0 ? 1.0f : 0.0f) + (v1 ? 1.0f : 0.0f));",
@@ -2007,6 +2047,7 @@ def generate_cuda_source(
     *,
     matmul_mode: str = "cublas",
     device_profile: DeviceProfile | None = None,
+    splitk_plans: Mapping[str, DecodeSplitKPlan] | None = None,
 ) -> str:
     """Generate CUDA C++ kernels for fused elementwise, reduction, and optional GEMM ops."""
 
@@ -2030,15 +2071,20 @@ def generate_cuda_source(
     if any(node.op in {Op.SOFTMAX, Op.LAYERNORM, Op.SUM} for node in kernel_nodes):
         lines.extend(_emit_reduction_helpers())
     if any(
-        node.op is Op.ATTENTION and attention_precision(graph, node) == "fp32"
+        node.op is Op.ATTENTION
+        and (not splitk_plans or node.id not in splitk_plans)
+        and attention_precision(graph, node) == "fp32"
         for node in kernel_nodes
     ):
         lines.extend(_emit_attention_helpers())
     if any(
-        node.op is Op.ATTENTION and attention_precision(graph, node) in {"tf32", "fp16"}
+        node.op is Op.ATTENTION
+        and (not splitk_plans or node.id not in splitk_plans)
+        and attention_precision(graph, node) in {"tf32", "fp16"}
         for node in kernel_nodes
     ):
         lines.extend(_emit_attention_tc_helpers())
+    emitted_splitk_fp16_helpers = False
     for node in kernel_nodes:
         if node.op is Op.FUSED:
             lines.extend(_emit_fused_kernel(graph, node))
@@ -2049,7 +2095,23 @@ def generate_cuda_source(
         elif node.op is Op.SUM:
             lines.extend(_emit_sum_kernel(graph, node))
         elif node.op is Op.ATTENTION:
-            lines.extend(_emit_attention_kernel(graph, node, device_profile=device_profile))
+            if splitk_plans and node.id in splitk_plans:
+                sk_plan = splitk_plans[node.id]
+                fp16_io = sk_plan.config.io_dtype == "float16"
+                src, _pname, _mname = emit_attention_decode_splitk_source(
+                    sk_plan.config.head_dim,
+                    fp16_io=fp16_io,
+                    num_warps=sk_plan.config.num_warps,
+                    causal=sk_plan.causal,
+                    has_causal_offset=sk_plan.causal_offset is not None,
+                    kernel_prefix=cuda_kernel_name(node.id),
+                    include_helpers=(fp16_io and not emitted_splitk_fp16_helpers),
+                )
+                if fp16_io:
+                    emitted_splitk_fp16_helpers = True
+                lines.append(src)
+            else:
+                lines.extend(_emit_attention_kernel(graph, node, device_profile=device_profile))
         elif node.op is Op.MATMUL:
             resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
             if resolved_mode == "naive":
@@ -2059,3 +2121,451 @@ def generate_cuda_source(
             else:
                 lines.extend(_emit_matmul_tiled_reg_kernel(graph, node))
     return "\n".join(lines)
+
+
+def splitk_kernel_names(node_id: str, plan: DecodeSplitKPlan) -> tuple[str, str]:
+    """Return ``(partial_kernel_name, merge_kernel_name)`` matching generated CUDA source."""
+
+    prefix = cuda_kernel_name(node_id)
+    fp16_io = plan.config.io_dtype == "float16"
+    tag = "fp16" if fp16_io else "fp32"
+    c_tag = "causal" if plan.causal else "full"
+    o_tag = "_off" if plan.causal_offset is not None else ""
+    part_name = (
+        f"{prefix}_splitk_{tag}_d{plan.config.head_dim}_w{plan.config.num_warps}_{c_tag}{o_tag}"
+    )
+    merge_name = f"{prefix}_merge_{tag}_d{plan.config.head_dim}"
+    return part_name, merge_name
+
+
+def emit_attention_decode_splitk_source(
+    head_dim: int,
+    *,
+    fp16_io: bool = False,
+    num_warps: int = 4,
+    causal: bool = False,
+    has_causal_offset: bool = False,
+    kernel_prefix: str = "deepcore_decode",
+    include_helpers: bool = True,
+) -> tuple[str, str, str]:
+    """Emit experimental Stage 1I-3B split-K FlashDecoding and stable merge CUDA kernels.
+
+    Supports ``head_dim`` in ``{32, 64, 128}`` for FP32 SIMT (``fp16_io=False``) and
+    FP16 I/O with FP32 accumulation (``fp16_io=True``). Partial workspace ``(po, pm, pl)``
+    is always FP32. Does not alter ``generate_cuda_source()`` or Stage 1F/1G hashes.
+    """
+
+    if head_dim not in {32, 64, 128}:
+        raise ValueError(f"decode split-K supports head_dim in {{32, 64, 128}}, got {head_dim}")
+    if num_warps <= 0 or num_warps * 32 > 1024:
+        raise ValueError(f"decode split-K invalid num_warps={num_warps}")
+
+    c_per_lane = head_dim // 32
+    tag = "fp16" if fp16_io else "fp32"
+    c_tag = "causal" if causal else "full"
+    o_tag = "_off" if has_causal_offset else ""
+    part_name = f"{kernel_prefix}_splitk_{tag}_d{head_dim}_w{num_warps}_{c_tag}{o_tag}"
+    merge_name = f"{kernel_prefix}_merge_{tag}_d{head_dim}"
+
+    io_in = "const unsigned short*" if fp16_io else "const float*"
+    io_out = "unsigned short*" if fp16_io else "float*"
+    off_param = ", int causal_offset" if has_causal_offset else ""
+
+    if causal and has_causal_offset:
+        valid_k_expr = (
+            "static_cast<int>(((static_cast<long long>(causal_offset) + 1LL) < "
+            "static_cast<long long>(sk)) ? (static_cast<long long>(causal_offset) + 1LL) : "
+            "static_cast<long long>(sk))"
+        )
+    elif causal:
+        valid_k_expr = "(1 < sk) ? 1 : sk"
+    else:
+        valid_k_expr = "sk"
+
+    helpers = ""
+    if fp16_io and include_helpers:
+        helpers = """
+__device__ __forceinline__ float _dc_dec_h2f(unsigned short h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  return f;
+}
+
+__device__ __forceinline__ unsigned short _dc_dec_f2h(float f) {
+  unsigned short h;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+  return h;
+}
+"""
+
+    if fp16_io:
+        q_load = f"""
+  const unsigned short* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) {{
+    q_reg[c] = _dc_dec_h2f(Qp[lane * {c_per_lane} + c]);
+  }}
+  const bool k_vec = ((reinterpret_cast<unsigned long long>(K + kv_off) & 7ULL) == 0ULL) && ({c_per_lane} == 4 || {c_per_lane} == 2);
+  const bool v_vec = ((reinterpret_cast<unsigned long long>(V + kv_off) & 7ULL) == 0ULL) && ({c_per_lane} == 4 || {c_per_lane} == 2);
+"""
+        k_dot = f"""
+    const unsigned short* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane * {c_per_lane};
+    if (k_vec && {c_per_lane} == 4) {{
+      const uint2 raw = *reinterpret_cast<const uint2*>(kp);
+      dot = q_reg[0] * _dc_dec_h2f(static_cast<unsigned short>(raw.x & 0xffffu))
+          + q_reg[1] * _dc_dec_h2f(static_cast<unsigned short>(raw.x >> 16))
+          + q_reg[2] * _dc_dec_h2f(static_cast<unsigned short>(raw.y & 0xffffu))
+          + q_reg[3] * _dc_dec_h2f(static_cast<unsigned short>(raw.y >> 16));
+    }} else if (k_vec && {c_per_lane} == 2) {{
+      const unsigned int raw = *reinterpret_cast<const unsigned int*>(kp);
+      dot = q_reg[0] * _dc_dec_h2f(static_cast<unsigned short>(raw & 0xffffu))
+          + q_reg[1] * _dc_dec_h2f(static_cast<unsigned short>(raw >> 16));
+    }} else {{
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) dot += q_reg[c] * _dc_dec_h2f(kp[c]);
+    }}
+"""
+        v_acc = f"""
+    const unsigned short* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane * {c_per_lane};
+    if (v_vec && {c_per_lane} == 4) {{
+      const uint2 raw = *reinterpret_cast<const uint2*>(vp);
+      o_w[0] = o_w[0] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.x & 0xffffu));
+      o_w[1] = o_w[1] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.x >> 16));
+      o_w[2] = o_w[2] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.y & 0xffffu));
+      o_w[3] = o_w[3] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.y >> 16));
+    }} else if (v_vec && {c_per_lane} == 2) {{
+      const unsigned int raw = *reinterpret_cast<const unsigned int*>(vp);
+      o_w[0] = o_w[0] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw & 0xffffu));
+      o_w[1] = o_w[1] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw >> 16));
+    }} else {{
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) o_w[c] = o_w[c] * alpha + p * _dc_dec_h2f(vp[c]);
+    }}
+"""
+        zero_out = f"O[static_cast<size_t>(bh_idx) * {head_dim} + lane + c * 32] = 0u;"
+        write_out = "_dc_dec_f2h(acc * inv_l)"
+        merge_write = "_dc_dec_f2h(out_val)"
+    else:
+        q_load = f"""
+  const float* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  const bool q_aligned = ((reinterpret_cast<unsigned long long>(Qp) & 15ULL) == 0ULL) && ({c_per_lane} == 4);
+  if (q_aligned && {c_per_lane} == 4) {{
+    const float4 qv = *reinterpret_cast<const float4*>(Qp + lane * 4);
+    q_reg[0] = qv.x;
+    q_reg[1] = qv.y;
+    q_reg[2] = qv.z;
+    q_reg[3] = qv.w;
+  }} else {{
+    #pragma unroll
+    for (int c = 0; c < {c_per_lane}; ++c) q_reg[c] = Qp[lane * {c_per_lane} + c];
+  }}
+  const bool k_vec = ((reinterpret_cast<unsigned long long>(K + kv_off) & 15ULL) == 0ULL) && ({c_per_lane} == 4 || {c_per_lane} == 2);
+  const bool v_vec = ((reinterpret_cast<unsigned long long>(V + kv_off) & 15ULL) == 0ULL) && ({c_per_lane} == 4 || {c_per_lane} == 2);
+"""
+        k_dot = f"""
+    const float* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane * {c_per_lane};
+    if (k_vec && {c_per_lane} == 4) {{
+      const float4 kv = *reinterpret_cast<const float4*>(kp);
+      dot = q_reg[0] * kv.x + q_reg[1] * kv.y + q_reg[2] * kv.z + q_reg[3] * kv.w;
+    }} else if (k_vec && {c_per_lane} == 2) {{
+      const float2 kv = *reinterpret_cast<const float2*>(kp);
+      dot = q_reg[0] * kv.x + q_reg[1] * kv.y;
+    }} else {{
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) dot += q_reg[c] * kp[c];
+    }}
+"""
+        v_acc = f"""
+    const float* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane * {c_per_lane};
+    if (v_vec && {c_per_lane} == 4) {{
+      const float4 vv = *reinterpret_cast<const float4*>(vp);
+      o_w[0] = o_w[0] * alpha + p * vv.x;
+      o_w[1] = o_w[1] * alpha + p * vv.y;
+      o_w[2] = o_w[2] * alpha + p * vv.z;
+      o_w[3] = o_w[3] * alpha + p * vv.w;
+    }} else if (v_vec && {c_per_lane} == 2) {{
+      const float2 vv = *reinterpret_cast<const float2*>(vp);
+      o_w[0] = o_w[0] * alpha + p * vv.x;
+      o_w[1] = o_w[1] * alpha + p * vv.y;
+    }} else {{
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) o_w[c] = o_w[c] * alpha + p * vp[c];
+    }}
+"""
+        zero_out = f"O[static_cast<size_t>(bh_idx) * {head_dim} + lane + c * 32] = 0.0f;"
+        write_out = "acc * inv_l"
+        merge_write = "out_val"
+
+    # Guard q_reg indexing in FP32 when C < 4 so NVRTC never warns or reads out of bounds.
+    if not fp16_io and c_per_lane == 1:
+        q_load = f"""
+  const float* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  q_reg[0] = Qp[lane];
+  const bool k_vec = false;
+  const bool v_vec = false;
+"""
+        k_dot = f"""
+    const float* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane;
+    dot = q_reg[0] * kp[0];
+"""
+        v_acc = f"""
+    const float* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane;
+    o_w[0] = o_w[0] * alpha + p * vp[0];
+"""
+    elif not fp16_io and c_per_lane == 2:
+        q_load = f"""
+  const float* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  q_reg[0] = Qp[lane * 2 + 0];
+  q_reg[1] = Qp[lane * 2 + 1];
+  const bool k_vec = ((reinterpret_cast<unsigned long long>(K + kv_off) & 7ULL) == 0ULL);
+  const bool v_vec = ((reinterpret_cast<unsigned long long>(V + kv_off) & 7ULL) == 0ULL);
+"""
+        k_dot = f"""
+    const float* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane * 2;
+    if (k_vec) {{
+      const float2 kv = *reinterpret_cast<const float2*>(kp);
+      dot = q_reg[0] * kv.x + q_reg[1] * kv.y;
+    }} else {{
+      dot = q_reg[0] * kp[0] + q_reg[1] * kp[1];
+    }}
+"""
+        v_acc = f"""
+    const float* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane * 2;
+    if (v_vec) {{
+      const float2 vv = *reinterpret_cast<const float2*>(vp);
+      o_w[0] = o_w[0] * alpha + p * vv.x;
+      o_w[1] = o_w[1] * alpha + p * vv.y;
+    }} else {{
+      o_w[0] = o_w[0] * alpha + p * vp[0];
+      o_w[1] = o_w[1] * alpha + p * vp[1];
+    }}
+"""
+    elif fp16_io and c_per_lane == 1:
+        q_load = f"""
+  const unsigned short* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  q_reg[0] = _dc_dec_h2f(Qp[lane]);
+  const bool k_vec = false;
+  const bool v_vec = false;
+"""
+        k_dot = f"""
+    const unsigned short* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane;
+    dot = q_reg[0] * _dc_dec_h2f(kp[0]);
+"""
+        v_acc = f"""
+    const unsigned short* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane;
+    o_w[0] = o_w[0] * alpha + p * _dc_dec_h2f(vp[0]);
+"""
+    elif fp16_io and c_per_lane == 2:
+        q_load = f"""
+  const unsigned short* Qp = Q + static_cast<size_t>(bh_idx) * {head_dim};
+  q_reg[0] = _dc_dec_h2f(Qp[lane * 2 + 0]);
+  q_reg[1] = _dc_dec_h2f(Qp[lane * 2 + 1]);
+  const bool k_vec = ((reinterpret_cast<unsigned long long>(K + kv_off) & 3ULL) == 0ULL);
+  const bool v_vec = ((reinterpret_cast<unsigned long long>(V + kv_off) & 3ULL) == 0ULL);
+"""
+        k_dot = f"""
+    const unsigned short* kp = K + kv_off + static_cast<size_t>(j) * {head_dim} + lane * 2;
+    if (k_vec) {{
+      const unsigned int raw = *reinterpret_cast<const unsigned int*>(kp);
+      dot = q_reg[0] * _dc_dec_h2f(static_cast<unsigned short>(raw & 0xffffu))
+          + q_reg[1] * _dc_dec_h2f(static_cast<unsigned short>(raw >> 16));
+    }} else {{
+      dot = q_reg[0] * _dc_dec_h2f(kp[0]) + q_reg[1] * _dc_dec_h2f(kp[1]);
+    }}
+"""
+        v_acc = f"""
+    const unsigned short* vp = V + kv_off + static_cast<size_t>(j) * {head_dim} + lane * 2;
+    if (v_vec) {{
+      const unsigned int raw = *reinterpret_cast<const unsigned int*>(vp);
+      o_w[0] = o_w[0] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw & 0xffffu));
+      o_w[1] = o_w[1] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw >> 16));
+    }} else {{
+      o_w[0] = o_w[0] * alpha + p * _dc_dec_h2f(vp[0]);
+      o_w[1] = o_w[1] * alpha + p * _dc_dec_h2f(vp[1]);
+    }}
+"""
+
+    src = f"""{helpers}
+extern "C" __global__ void {part_name}(
+    {io_in} Q, {io_in} K, {io_in} V, {io_out} O,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int bh, int sk, int scale_bits, int num_splits{off_param}) {{
+  const int split_idx = blockIdx.x;
+  const int bh_idx = blockIdx.y;
+  if (bh_idx >= bh || split_idx >= num_splits) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const float scale = __int_as_float(scale_bits);
+  const int valid_k = {valid_k_expr};
+
+  if (valid_k <= 0) {{
+    if (warp_id == 0) {{
+      if (num_splits == 1) {{
+        #pragma unroll
+        for (int c = 0; c < {c_per_lane}; ++c) {{
+          {zero_out}
+        }}
+      }} else {{
+        const int p_idx = bh_idx * num_splits + split_idx;
+        if (lane == 0) {{
+          partial_m[p_idx] = __int_as_float(0xff800000);
+          partial_l[p_idx] = 0.0f;
+        }}
+        #pragma unroll
+        for (int c = 0; c < {c_per_lane}; ++c) {{
+          partial_o[static_cast<size_t>(p_idx) * {head_dim} + lane + c * 32] = 0.0f;
+        }}
+      }}
+    }}
+    return;
+  }}
+
+  const int chunk = (valid_k + num_splits - 1) / num_splits;
+  const int k_begin = split_idx * chunk;
+  int k_end = k_begin + chunk;
+  if (k_end > valid_k) k_end = valid_k;
+
+  if (k_begin >= k_end) {{
+    if (num_splits > 1 && warp_id == 0) {{
+      const int p_idx = bh_idx * num_splits + split_idx;
+      if (lane == 0) {{
+        partial_m[p_idx] = __int_as_float(0xff800000);
+        partial_l[p_idx] = 0.0f;
+      }}
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) {{
+        partial_o[static_cast<size_t>(p_idx) * {head_dim} + lane + c * 32] = 0.0f;
+      }}
+    }}
+    return;
+  }}
+
+  const size_t kv_off = static_cast<size_t>(bh_idx) * static_cast<size_t>(sk) * {head_dim};
+  float q_reg[{c_per_lane}];
+{q_load}
+  float m_w = __int_as_float(0xff800000);
+  float l_w = 0.0f;
+  float o_w[{c_per_lane}];
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) o_w[c] = 0.0f;
+
+  // Warp-strided streaming KV loop: zero __syncthreads() inside loop.
+  for (int j = k_begin + warp_id; j < k_end; j += {num_warps}) {{
+    float dot = 0.0f;
+{k_dot}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    }}
+    const float s = dot * scale;
+    const float m_new = fmaxf(m_w, s);
+    const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+    const float p = expf(s - m_new);
+    l_w = l_w * alpha + p;
+    m_w = m_new;
+{v_acc}
+  }}
+
+  __shared__ float s_m[{num_warps}];
+  __shared__ float s_l[{num_warps}];
+  __shared__ float s_o[{num_warps}][{head_dim}];
+  if (lane == 0) {{
+    s_m[warp_id] = m_w;
+    s_l[warp_id] = l_w;
+  }}
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) s_o[warp_id][lane * {c_per_lane} + c] = o_w[c];
+  __syncthreads();
+
+  if (warp_id == 0) {{
+    float g_m = __int_as_float(0xff800000);
+    bool any_nan = false;
+    #pragma unroll
+    for (int w = 0; w < {num_warps}; ++w) {{
+      if (isnan(s_l[w]) || isnan(s_m[w])) {{
+        any_nan = true;
+      }} else if (s_l[w] > 0.0f) {{
+        g_m = fmaxf(g_m, s_m[w]);
+      }}
+    }}
+    float g_l = 0.0f;
+    float alphas[{num_warps}];
+    #pragma unroll
+    for (int w = 0; w < {num_warps}; ++w) {{
+      const float a = (!any_nan && s_l[w] > 0.0f && isfinite(g_m)) ? expf(s_m[w] - g_m) : 0.0f;
+      alphas[w] = a;
+      g_l += a * s_l[w];
+    }}
+    if (any_nan) {{
+      g_m = __int_as_float(0x7fc00000);
+      g_l = __int_as_float(0x7fc00000);
+    }}
+    if (num_splits == 1) {{
+      const float inv_l = any_nan ? __int_as_float(0x7fc00000) : ((g_l > 0.0f) ? (1.0f / g_l) : 0.0f);
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) {{
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < {num_warps}; ++w) acc += alphas[w] * s_o[w][lane * {c_per_lane} + c];
+        O[static_cast<size_t>(bh_idx) * {head_dim} + lane * {c_per_lane} + c] = {write_out};
+      }}
+    }} else {{
+      const int p_idx = bh_idx * num_splits + split_idx;
+      if (lane == 0) {{
+        partial_m[p_idx] = g_m;
+        partial_l[p_idx] = g_l;
+      }}
+      #pragma unroll
+      for (int c = 0; c < {c_per_lane}; ++c) {{
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < {num_warps}; ++w) acc += alphas[w] * s_o[w][lane * {c_per_lane} + c];
+        partial_o[static_cast<size_t>(p_idx) * {head_dim} + lane * {c_per_lane} + c] = acc;
+      }}
+    }}
+  }}
+}}
+
+extern "C" __global__ void {merge_name}(
+    const float* __restrict__ partial_o,
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    {io_out} O,
+    int bh, int num_splits) {{
+  const int bh_idx = blockIdx.x;
+  if (bh_idx >= bh) return;
+  const int tid = threadIdx.x;
+  if (tid >= {head_dim}) return;
+
+  const int base_p = bh_idx * num_splits;
+  float g_m = __int_as_float(0xff800000);
+  bool any_nan = false;
+  for (int p = 0; p < num_splits; ++p) {{
+    const float mp = partial_m[base_p + p];
+    const float lp = partial_l[base_p + p];
+    if (isnan(mp) || isnan(lp)) {{
+      any_nan = true;
+    }} else if (lp > 0.0f) {{
+      g_m = fmaxf(g_m, mp);
+    }}
+  }}
+  float g_l = 0.0f;
+  float acc = 0.0f;
+  if (!any_nan && isfinite(g_m)) {{
+    for (int p = 0; p < num_splits; ++p) {{
+      const float lp = partial_l[base_p + p];
+      if (lp > 0.0f) {{
+        const float a = expf(partial_m[base_p + p] - g_m);
+        g_l += a * lp;
+        acc += a * partial_o[static_cast<size_t>(base_p + p) * {head_dim} + tid];
+      }}
+    }}
+  }}
+  const float out_val = any_nan ? __int_as_float(0x7fc00000) : ((g_l > 0.0f) ? (acc / g_l) : 0.0f);
+  O[static_cast<size_t>(bh_idx) * {head_dim} + tid] = {merge_write};
+}}
+"""
+    return src, part_name, merge_name

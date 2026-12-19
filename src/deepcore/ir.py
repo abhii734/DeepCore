@@ -206,6 +206,20 @@ def _infer_attention(
     causal = attributes.get("causal", False)
     if not isinstance(causal, bool):
         raise GraphValidationError("attention causal attribute must be a boolean")
+    causal_offset = attributes.get("causal_offset")
+    if causal_offset is not None:
+        if isinstance(causal_offset, bool) or not isinstance(causal_offset, int):
+            raise GraphValidationError("attention causal_offset must be an integer or None")
+        if causal_offset < 0:
+            raise GraphValidationError("attention causal_offset must be non-negative")
+        int32_max = 2_147_483_647
+        if causal_offset > int32_max:
+            raise GraphValidationError("attention causal_offset exceeds int32 maximum (2147483647)")
+        if sq > 0 and causal_offset > int32_max - (sq - 1):
+            raise GraphValidationError(
+                f"attention q_idx + causal_offset overflows int32 for sq={sq}, "
+                f"causal_offset={causal_offset}"
+            )
     scale = attributes.get("scale")
     if scale is not None and (
         isinstance(scale, bool)

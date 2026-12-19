@@ -42,6 +42,7 @@ class DeviceProfile:
     regs_per_sm: int = 65_536
     sm_count: int = 1
     driver_reserved_smem_bytes: int = DEFAULT_DRIVER_RESERVED_SMEM_BYTES
+    device_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.compute_capability < 0:
@@ -68,6 +69,13 @@ class DeviceProfile:
         dev = cp.cuda.Device() if device is None else device
         attrs = dev.attributes
         cc = int(dev.compute_capability)
+        raw_name = cp.cuda.runtime.getDeviceProperties(int(dev.id)).get("name")
+        if isinstance(raw_name, bytes):
+            dev_name: str | None = raw_name.decode("utf-8", errors="replace")
+        elif raw_name is not None:
+            dev_name = str(raw_name)
+        else:
+            dev_name = None
         return cls(
             arch_name=f"sm_{cc}",
             compute_capability=cc,
@@ -85,6 +93,7 @@ class DeviceProfile:
             driver_reserved_smem_bytes=int(
                 attrs.get("ReservedSharedMemoryPerBlock", DEFAULT_DRIVER_RESERVED_SMEM_BYTES)
             ),
+            device_name=dev_name,
         )
 
 
@@ -794,6 +803,7 @@ class AttentionDispatchResult:
     reason: str
     device_profile: DeviceProfile | None
     arch_performance_validated: bool
+    causal_offset: int | None = None
 
 
 def dispatch_attention(
@@ -875,6 +885,19 @@ def dispatch_attention(
     grid = validate_attention_launch_geometry(b, h, sq, sk, d, selected)
     block = (selected.threads_per_block, 1)
     causal = bool(node.attrs.get("causal", False))
+    raw_offset = node.attrs.get("causal_offset")
+    causal_offset: int | None = None
+    if raw_offset is not None:
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int):
+            raise ValueError("attention causal_offset must be an integer or None")
+        if raw_offset < 0 or raw_offset > 2_147_483_647:
+            raise ValueError("attention causal_offset must be in [0, 2147483647]")
+        if sq > 0 and raw_offset > 2_147_483_647 - (sq - 1):
+            raise ValueError(
+                f"attention q_idx + causal_offset overflows int32 for sq={sq}, "
+                f"causal_offset={raw_offset}"
+            )
+        causal_offset = raw_offset
     scale_attr = node.attrs.get("scale")
     scale_float = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
     scale_bits = struct.unpack("<i", struct.pack("<f", scale_float))[0]
@@ -908,4 +931,687 @@ def dispatch_attention(
         reason=reason,
         device_profile=device_profile,
         arch_performance_validated=arch_perf_validated,
+        causal_offset=causal_offset,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1I-3B: Experimental Split-K FlashDecoding Registry & Selection Helper
+# Strictly separate from ATTENTION_CONFIG_REGISTRY and production dispatch.
+# Every entry has production_enabled=False until Stage 1I-3C/1I-4 promotion.
+# ---------------------------------------------------------------------------
+
+SUPPORTED_DECODE_SPLITS: tuple[int, ...] = (1, 2, 4, 8, 16)
+SplitRoundingMode = Literal["floor", "ceil", "nearest"]
+# Calibrated on RTX 2050 (sm_86, 16 SMs) in Stage 1I-3C-1 (stage1i-split-calibration.json):
+# 16/16 wins (8/8 FP32, 8/8 FP16-in16), 0 ties, 0 losses, 0 empty partitions.
+DEFAULT_SPLITK_TARGET_CTAS_PER_SM = 5
+DEFAULT_SPLITK_MIN_KEYS_PER_SPLIT = 32
+DEFAULT_SPLITK_ROUNDING: SplitRoundingMode = "ceil"
+DEFAULT_SPLITK_MAX_SPLITS = 16
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeSplitKConfig:
+    """Immutable experimental metadata for one split-K FlashDecoding kernel family entry."""
+
+    config_id: str
+    kernel_family: str
+    precision: AttentionPrecision
+    io_dtype: AttentionIODType
+    accum_dtype: Literal["float32"]
+    workspace_dtype: Literal["float32"]
+    head_dim: int
+    num_warps: int
+    supported_splits: tuple[int, ...]
+    min_compute_capability: int
+    static_smem_bytes: int
+    regs_per_thread: int | None
+    local_bytes: int | None
+    target_arch: str
+    tolerance: NumericalTolerance
+    evidence_artifacts: tuple[str, ...]
+    implemented: bool
+    correctness_validated: bool
+    performance_measured: bool
+    holdout_validated: bool
+    production_enabled: bool
+
+    def __post_init__(self) -> None:
+        if self.production_enabled and not (
+            self.implemented
+            and self.correctness_validated
+            and self.performance_measured
+            and self.holdout_validated
+        ):
+            raise ValueError(
+                f"Split-K config {self.config_id!r} cannot be production_enabled "
+                "without passing all prior validation states"
+            )
+        if self.head_dim not in {32, 64, 128}:
+            raise ValueError(f"Unsupported decode split-K head_dim: {self.head_dim}")
+        if self.num_warps <= 0 or (self.num_warps * 32) > 1024:
+            raise ValueError(f"Invalid num_warps={self.num_warps}")
+        if self.accum_dtype != "float32" or self.workspace_dtype != "float32":
+            raise ValueError("split-K accumulation and merge workspace must stay float32")
+        if self.io_dtype == "float16" and self.precision != "fp16":
+            raise ValueError("float16 I/O requires precision='fp16'")
+        if self.precision == "tf32":
+            raise ValueError("TF32 split-K is intentionally excluded in Stage 1I-3B")
+
+    @property
+    def threads_per_block(self) -> int:
+        return self.num_warps * 32
+
+
+DECODE_SPLITK_CONFIG_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp32_d32_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp32",
+        io_dtype="float32",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=32,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=544,
+        regs_per_thread=35,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP32_SIMT_TOLERANCE,
+        evidence_artifacts=(
+            "docs/STAGE1I_DECODE_INVESTIGATION.md",
+            "benchmarks/results/stage1i-split-calibration.json",
+            "benchmarks/results/stage1i-runtime-integration.json",
+            "benchmarks/results/stage1i-holdout-audit.json",
+        ),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=True,
+        production_enabled=True,
+    ),
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp32_d64_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp32",
+        io_dtype="float32",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=64,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=1_056,
+        regs_per_thread=36,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP32_SIMT_TOLERANCE,
+        evidence_artifacts=(
+            "docs/STAGE1I_DECODE_INVESTIGATION.md",
+            "benchmarks/results/stage1i-split-calibration.json",
+            "benchmarks/results/stage1i-runtime-integration.json",
+            "benchmarks/results/stage1i-holdout-audit.json",
+        ),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=True,
+        production_enabled=True,
+    ),
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp32_d128_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp32",
+        io_dtype="float32",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=128,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=2_080,
+        regs_per_thread=40,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP32_SIMT_TOLERANCE,
+        evidence_artifacts=(
+            "docs/STAGE1I_DECODE_INVESTIGATION.md",
+            "benchmarks/results/stage1i-split-calibration.json",
+            "benchmarks/results/stage1i-runtime-integration.json",
+            "benchmarks/results/stage1i-holdout-audit.json",
+        ),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=True,
+        production_enabled=True,
+    ),
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp16_in16_d32_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp16",
+        io_dtype="float16",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=32,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=544,
+        regs_per_thread=33,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP16_IN16_TC_TOLERANCE,
+        evidence_artifacts=("docs/STAGE1I_DECODE_INVESTIGATION.md",),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=False,
+        production_enabled=False,
+    ),
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp16_in16_d64_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp16",
+        io_dtype="float16",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=64,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=1_056,
+        regs_per_thread=40,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP16_IN16_TC_TOLERANCE,
+        evidence_artifacts=(
+            "docs/STAGE1I_DECODE_INVESTIGATION.md",
+            "benchmarks/results/stage1i-split-calibration.json",
+            "benchmarks/results/stage1i-runtime-integration.json",
+            "benchmarks/results/stage1i-holdout-audit.json",
+        ),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=True,
+        production_enabled=True,
+    ),
+    DecodeSplitKConfig(
+        config_id="decode_splitk_fp16_in16_d128_w4_exp",
+        kernel_family="flash_decoding_splitk_simt",
+        precision="fp16",
+        io_dtype="float16",
+        accum_dtype="float32",
+        workspace_dtype="float32",
+        head_dim=128,
+        num_warps=4,
+        supported_splits=SUPPORTED_DECODE_SPLITS,
+        min_compute_capability=0,
+        static_smem_bytes=2_080,
+        regs_per_thread=40,
+        local_bytes=0,
+        target_arch="sm_86",
+        tolerance=FP16_IN16_TC_TOLERANCE,
+        evidence_artifacts=(
+            "docs/STAGE1I_DECODE_INVESTIGATION.md",
+            "benchmarks/results/stage1i-split-calibration.json",
+            "benchmarks/results/stage1i-runtime-integration.json",
+            "benchmarks/results/stage1i-holdout-audit.json",
+        ),
+        implemented=True,
+        correctness_validated=True,
+        performance_measured=True,
+        holdout_validated=True,
+        production_enabled=True,
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeSplitKPlan:
+    """Deterministic experimental split-K launch & workspace plan (not production dispatch)."""
+
+    config: DecodeSplitKConfig
+    bh: int
+    sk: int
+    valid_k: int
+    num_splits: int
+    grid_partial: tuple[int, int]
+    block_partial: tuple[int, int]
+    grid_merge: tuple[int, int]
+    block_merge: tuple[int, int]
+    workspace: Any
+    causal: bool
+    causal_offset: int | None
+    reason: str
+    device_profile: DeviceProfile | None
+    arch_performance_validated: bool
+    scale_bits: int = 0
+
+
+def _choose_num_splits(
+    bh: int,
+    valid_k: int,
+    supported_splits: tuple[int, ...],
+    sm_count: int,
+    *,
+    target_ctas_per_sm: int,
+    min_keys_per_split: int,
+    rounding: SplitRoundingMode,
+    max_splits: int,
+    forced_splits: int | None,
+) -> tuple[int, str]:
+    if forced_splits is not None:
+        if isinstance(forced_splits, bool) or not isinstance(forced_splits, int):
+            raise ValueError(f"forced_splits must be an integer or None, got {forced_splits!r}")
+        if forced_splits not in supported_splits:
+            raise ValueError(
+                f"forced_splits={forced_splits} is not in supported_splits {supported_splits}"
+            )
+        return forced_splits, f"forced_splits={forced_splits};bh={bh};valid_k={valid_k}"
+
+    if bh == 0 or valid_k == 0:
+        return 1, f"empty_work(bh={bh},valid_k={valid_k});splits=1"
+
+    supported = tuple(s for s in supported_splits if s <= max_splits)
+    if not supported:
+        raise ValueError(
+            f"max_splits={max_splits} excludes all supported_splits {supported_splits}"
+        )
+    target_ctas = target_ctas_per_sm * sm_count
+    max_by_keys = max(1, valid_k // min_keys_per_split)
+    desired = math.ceil(target_ctas / bh)
+    key_cap = max(s for s in supported if s <= max_by_keys)
+    if rounding == "floor":
+        capped = max(1, min(desired, key_cap))
+        num_splits = max(s for s in supported if s <= capped)
+    elif rounding == "ceil":
+        cand_ge = [s for s in supported if s >= desired]
+        rounded = cand_ge[0] if cand_ge else supported[-1]
+        num_splits = min(rounded, key_cap)
+    elif rounding == "nearest":
+        legal = [s for s in supported if s <= key_cap]
+        num_splits = min(legal, key=lambda s: (abs(s - desired), s))
+    else:
+        raise ValueError(
+            f"Unsupported rounding mode {rounding!r}; expected floor, ceil, or nearest"
+        )
+    reason = (
+        f"target_ctas={target_ctas}({target_ctas_per_sm}x{sm_count}SM);"
+        f"bh={bh};valid_k={valid_k};desired={desired};max_by_keys={max_by_keys};"
+        f"rounding={rounding};max_splits={max_splits};selected_splits={num_splits}"
+    )
+    return num_splits, reason
+
+
+def select_decode_splitk_plan(
+    bh: int,
+    sk: int,
+    head_dim: int,
+    *,
+    precision: str,
+    io_dtype: str,
+    causal: bool = False,
+    causal_offset: int | None = None,
+    scale_bits: int | None = None,
+    device_profile: DeviceProfile | None = None,
+    target_ctas_per_sm: int = DEFAULT_SPLITK_TARGET_CTAS_PER_SM,
+    min_keys_per_split: int = DEFAULT_SPLITK_MIN_KEYS_PER_SPLIT,
+    rounding: SplitRoundingMode = DEFAULT_SPLITK_ROUNDING,
+    max_splits: int = DEFAULT_SPLITK_MAX_SPLITS,
+    forced_splits: int | None = None,
+    owner_node_id: str = "attn",
+    birth: int = 0,
+    death: int = 0,
+) -> DecodeSplitKPlan:
+    """Deterministically select an experimental split-K FlashDecoding plan (Sq=1 only).
+
+    Separate from ``dispatch_attention()`` — never mutates production dispatch,
+    never changes precision, and explicitly rejects ``tf32`` and ``fp16_in32``.
+    """
+
+    import struct
+
+    from ..memory import plan_splitk_decode_workspace
+
+    if isinstance(bh, bool) or not isinstance(bh, int) or bh < 0:
+        raise ValueError(f"bh must be a non-negative integer, got {bh!r}")
+    if bh > CUDA_MAX_GRID_Y:
+        raise ValueError(f"bh={bh} exceeds CUDA grid_y limit {CUDA_MAX_GRID_Y}")
+    if isinstance(sk, bool) or not isinstance(sk, int) or sk < 0:
+        raise ValueError(f"sk must be a non-negative integer, got {sk!r}")
+    if target_ctas_per_sm <= 0:
+        raise ValueError(f"target_ctas_per_sm must be positive, got {target_ctas_per_sm}")
+    if min_keys_per_split <= 0:
+        raise ValueError(f"min_keys_per_split must be positive, got {min_keys_per_split}")
+    if isinstance(max_splits, bool) or not isinstance(max_splits, int) or max_splits <= 0:
+        raise ValueError(f"max_splits must be a positive integer, got {max_splits!r}")
+
+    if causal_offset is not None:
+        if isinstance(causal_offset, bool) or not isinstance(causal_offset, int):
+            raise ValueError("causal_offset must be an integer or None")
+        if causal_offset < 0 or causal_offset > CUDA_INT32_MAX:
+            raise ValueError(f"causal_offset must be in [0, {CUDA_INT32_MAX}]")
+
+    if precision == "tf32" or (precision == "fp16" and io_dtype == "float32"):
+        raise ValueError(
+            f"Split-K decode is not implemented for precision={precision!r}, io_dtype={io_dtype!r}; "
+            "only ('fp32', 'float32') and ('fp16', 'float16') are supported."
+        )
+
+    matches = [
+        cfg
+        for cfg in DECODE_SPLITK_CONFIG_REGISTRY
+        if cfg.precision == precision and cfg.io_dtype == io_dtype and cfg.head_dim == head_dim
+    ]
+    if not matches:
+        raise ValueError(
+            f"No experimental split-K config for precision={precision!r}, "
+            f"io_dtype={io_dtype!r}, head_dim={head_dim}"
+        )
+    cfg = matches[0]
+    if device_profile is not None:
+        if device_profile.compute_capability < cfg.min_compute_capability:
+            raise RuntimeError(
+                f"Split-K config {cfg.config_id!r} requires CC >= "
+                f"{cfg.min_compute_capability / 10:.1f}, got {device_profile.arch_name}"
+            )
+        if cfg.static_smem_bytes > device_profile.max_static_smem_per_block:
+            raise RuntimeError(
+                f"Split-K config {cfg.config_id!r} requires {cfg.static_smem_bytes} B static SMEM, "
+                f"exceeding {device_profile.max_static_smem_per_block} B on {device_profile.arch_name}"
+            )
+
+    if bh > 0 and sk > 0 and bh * sk * head_dim > CUDA_INT32_MAX:
+        raise OverflowError("Generated CUDA split-K decode kernels require < 2^31 KV elements")
+
+    # Respect Stage 1I-3A causal semantics strictly: omitted offset => local 0 offset.
+    eff_offset = 0 if causal_offset is None else causal_offset
+    valid_k = min(sk, eff_offset + 1) if causal else sk
+
+    sm_count = 1 if device_profile is None else device_profile.sm_count
+    num_splits, sel_reason = _choose_num_splits(
+        bh,
+        valid_k,
+        cfg.supported_splits,
+        sm_count,
+        target_ctas_per_sm=target_ctas_per_sm,
+        min_keys_per_split=min_keys_per_split,
+        rounding=rounding,
+        max_splits=max_splits,
+        forced_splits=forced_splits,
+    )
+    reason = f"{sel_reason};causal_offset={causal_offset!r}"
+
+    workspace = plan_splitk_decode_workspace(
+        owner_node_id, bh, num_splits, head_dim, birth=birth, death=death
+    )
+    if scale_bits is None:
+        resolved_scale_bits = struct.unpack("<i", struct.pack("<f", 1.0 / math.sqrt(head_dim)))[0]
+    else:
+        resolved_scale_bits = scale_bits
+    arch_perf_validated = device_profile is not None and device_profile.arch_name == cfg.target_arch
+    grid_merge = (bh, 1) if num_splits > 1 and bh > 0 else (0, 0)
+    block_merge = (head_dim, 1) if num_splits > 1 and bh > 0 else (0, 0)
+    return DecodeSplitKPlan(
+        config=cfg,
+        bh=bh,
+        sk=sk,
+        valid_k=valid_k,
+        num_splits=num_splits,
+        grid_partial=(num_splits, bh) if bh > 0 else (0, 0),
+        block_partial=(cfg.threads_per_block, 1),
+        grid_merge=grid_merge,
+        block_merge=block_merge,
+        workspace=workspace,
+        causal=causal,
+        causal_offset=causal_offset,
+        reason=reason,
+        device_profile=device_profile,
+        arch_performance_validated=arch_perf_validated,
+        scale_bits=resolved_scale_bits,
+    )
+
+
+def is_decode_splitk_eligible(
+    graph: Any,
+    node: Any,
+    *,
+    device_profile: DeviceProfile | None = None,
+) -> bool:
+    """Return True iff ``node`` qualifies for opt-in experimental split-K FlashDecoding.
+
+    Strictly limits experimental routing to:
+    - single-query decoding (``Sq == 1``),
+    - explicit ``('fp32', 'float32')`` or ``('fp16', 'float16')`` (never TF32 / FP16-in32),
+    - ``head_dim`` in ``{32, 64, 128}``,
+    - non-causal OR causal with an explicit ``causal_offset`` (omitted ``causal_offset``
+      remains on the existing Stage 1F/1G kernel to preserve legacy local-index semantics).
+    """
+
+    from ..ir import Op
+
+    if node.op is not Op.ATTENTION:
+        return False
+    q_type = graph.node(node.inputs[0]).output_type
+    _b, _h, sq, d = q_type.shape
+    if sq != 1 or d not in {32, 64, 128}:
+        return False
+    io_dtype_str = q_type.dtype.value
+    if io_dtype_str not in {"float32", "float16"}:
+        return False
+    default_prec = "fp16" if io_dtype_str == "float16" else "fp32"
+    precision_str = str(node.attrs.get("precision", default_prec))
+    if not (
+        (precision_str == "fp32" and io_dtype_str == "float32")
+        or (precision_str == "fp16" and io_dtype_str == "float16")
+    ):
+        return False
+    causal = bool(node.attrs.get("causal", False))
+    causal_offset = node.attrs.get("causal_offset")
+    if causal and causal_offset is None:
+        return False
+    matches = [
+        cfg
+        for cfg in DECODE_SPLITK_CONFIG_REGISTRY
+        if cfg.precision == precision_str and cfg.io_dtype == io_dtype_str and cfg.head_dim == d
+    ]
+    if not matches:
+        return False
+    cfg = matches[0]
+    if device_profile is not None:
+        if device_profile.compute_capability < cfg.min_compute_capability:
+            return False
+        if cfg.static_smem_bytes > device_profile.max_static_smem_per_block:
+            return False
+    return True
+
+
+def select_decode_splitk_plan_for_node(
+    graph: Any,
+    node: Any,
+    *,
+    device_profile: DeviceProfile | None = None,
+    forced_splits: int | None = None,
+    birth: int = 0,
+    death: int = 0,
+) -> DecodeSplitKPlan:
+    """Build a ``DecodeSplitKPlan`` directly from an ``Op.ATTENTION`` graph node."""
+
+    import struct
+
+    q_type = graph.node(node.inputs[0]).output_type
+    k_type = graph.node(node.inputs[1]).output_type
+    b, h, sq, d = q_type.shape
+    if sq != 1:
+        raise ValueError(f"Split-K FlashDecoding requires sq == 1, got sq={sq}")
+    sk = k_type.shape[2]
+    io_dtype_str = q_type.dtype.value
+    default_prec = "fp16" if io_dtype_str == "float16" else "fp32"
+    precision_str = str(node.attrs.get("precision", default_prec))
+    causal = bool(node.attrs.get("causal", False))
+    causal_offset = node.attrs.get("causal_offset")
+    scale_attr = node.attrs.get("scale")
+    scale_float = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
+    scale_bits = struct.unpack("<i", struct.pack("<f", scale_float))[0]
+    return select_decode_splitk_plan(
+        b * h,
+        sk,
+        d,
+        precision=precision_str,
+        io_dtype=io_dtype_str,
+        causal=causal,
+        causal_offset=causal_offset,
+        scale_bits=scale_bits,
+        device_profile=device_profile,
+        forced_splits=forced_splits,
+        owner_node_id=node.id,
+        birth=birth,
+        death=death,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1I-4 Approved Narrow Production Promotion Gates (RTX 2050, sm_86, 16 SMs)
+# 5 configs enabled within explicit eligibility domains; fp16_in16 d=32, fp32 d=128
+# at B*H=1, fp16_in16 d=64/128 at B*H=1, TF32, FP16-in32, causal_offset=None,
+# Sq!=1, and unvalidated devices retain Stage 1F/1G. dispatch_attention() unchanged.
+# ---------------------------------------------------------------------------
+
+VALIDATED_RTX2050_DECODE_DEVICE_NAME = "NVIDIA GeForce RTX 2050"
+
+
+@dataclass(frozen=True, slots=True)
+class DecodePromotionRule:
+    """Per-configuration production routing gate for validated split-K decode configs."""
+
+    config_id: str
+    min_bh: int
+    caveat: str
+
+
+PROMOTION_CANDIDATE_DECODE_RULES: dict[str, DecodePromotionRule] = {
+    "decode_splitk_fp32_d32_w4_exp": DecodePromotionRule(
+        config_id="decode_splitk_fp32_d32_w4_exp",
+        min_bh=1,
+        caveat="Validated strictly on NVIDIA GeForce RTX 2050 (sm_86, 16 SMs).",
+    ),
+    "decode_splitk_fp32_d64_w4_exp": DecodePromotionRule(
+        config_id="decode_splitk_fp32_d64_w4_exp",
+        min_bh=1,
+        caveat="Validated strictly on NVIDIA GeForce RTX 2050 (sm_86, 16 SMs).",
+    ),
+    "decode_splitk_fp32_d128_w4_exp": DecodePromotionRule(
+        config_id="decode_splitk_fp32_d128_w4_exp",
+        min_bh=2,
+        caveat=(
+            "Validated on RTX 2050 (sm_86, 16 SMs) for bh >= 2 only "
+            "(bh=1 excluded: 0.941763x vs FP32 cuBLAS, CI [+4.300797, +4.941604] us)."
+        ),
+    ),
+    # decode_splitk_fp16_in16_d32_w4_exp is intentionally excluded (kept experimental).
+    "decode_splitk_fp16_in16_d64_w4_exp": DecodePromotionRule(
+        config_id="decode_splitk_fp16_in16_d64_w4_exp",
+        min_bh=2,
+        caveat="Validated on RTX 2050 (sm_86, 16 SMs) for bh >= 2 only (bh=1 excluded).",
+    ),
+    "decode_splitk_fp16_in16_d128_w4_exp": DecodePromotionRule(
+        config_id="decode_splitk_fp16_in16_d128_w4_exp",
+        min_bh=2,
+        caveat="Validated on RTX 2050 (sm_86, 16 SMs) for bh >= 2 only (bh=1 excluded).",
+    ),
+}
+
+
+def is_validated_rtx2050_decode_profile(device: DeviceProfile | None) -> bool:
+    """Return True only for the exact measured RTX 2050 (sm_86, 16-SM) hardware profile.
+
+    Prevents equating other SM 8.6 GPUs (e.g. RTX 3060/3090/A10 or unnamed 16-SM SKUs)
+    with the measured RTX 2050 evidence profile.
+    """
+
+    if device is None:
+        return False
+    return (
+        device.device_name == VALIDATED_RTX2050_DECODE_DEVICE_NAME
+        and device.arch_name == DEFAULT_RTX2050_PROFILE.arch_name
+        and device.compute_capability == DEFAULT_RTX2050_PROFILE.compute_capability
+        and device.sm_count == DEFAULT_RTX2050_PROFILE.sm_count
+        and device.max_static_smem_per_block == DEFAULT_RTX2050_PROFILE.max_static_smem_per_block
+        and device.max_optin_smem_per_block == DEFAULT_RTX2050_PROFILE.max_optin_smem_per_block
+        and device.smem_per_sm == DEFAULT_RTX2050_PROFILE.smem_per_sm
+        and device.regs_per_sm == DEFAULT_RTX2050_PROFILE.regs_per_sm
+        and device.driver_reserved_smem_bytes == DEFAULT_RTX2050_PROFILE.driver_reserved_smem_bytes
+    )
+
+
+def is_decode_splitk_promotion_eligible(
+    graph: Any,
+    node: Any,
+    *,
+    device_profile: DeviceProfile | None = None,
+) -> tuple[bool, str]:
+    """Evaluate the proposed narrow Stage 1I-4 promotion eligibility gates (read-only).
+
+    Does NOT activate production routing or mutate precision/flags; returns
+    ``(eligible, reason)`` so unsupported shapes, dtypes, causal modes, and devices
+    explicitly retain the existing Stage 1F/1G fallback.
+    """
+
+    from ..ir import Op
+
+    if node.op is not Op.ATTENTION:
+        return False, "not_attention_op"
+    if not is_validated_rtx2050_decode_profile(device_profile):
+        return False, "unvalidated_device_profile"
+    assert device_profile is not None
+
+    q_type = graph.node(node.inputs[0]).output_type
+    b, h, sq, d = q_type.shape
+    bh = b * h
+    if sq != 1:
+        return False, f"sq_not_1(sq={sq})"
+    if d not in {32, 64, 128}:
+        return False, f"unsupported_head_dim(d={d})"
+    io_dtype_str = q_type.dtype.value
+    if io_dtype_str not in {"float32", "float16"}:
+        return False, f"unsupported_io_dtype({io_dtype_str})"
+    default_prec = "fp16" if io_dtype_str == "float16" else "fp32"
+    precision_str = str(node.attrs.get("precision", default_prec))
+    if not (
+        (precision_str == "fp32" and io_dtype_str == "float32")
+        or (precision_str == "fp16" and io_dtype_str == "float16")
+    ):
+        return False, f"excluded_precision_io({precision_str},{io_dtype_str})"
+
+    causal = bool(node.attrs.get("causal", False))
+    causal_offset = node.attrs.get("causal_offset")
+    if causal and causal_offset is None:
+        return False, "causal_missing_explicit_offset"
+
+    matches = [
+        cfg
+        for cfg in DECODE_SPLITK_CONFIG_REGISTRY
+        if cfg.precision == precision_str and cfg.io_dtype == io_dtype_str and cfg.head_dim == d
+    ]
+    if not matches:
+        return False, f"no_splitk_config({precision_str},{io_dtype_str},d={d})"
+    cfg = matches[0]
+    if not (cfg.production_enabled and cfg.holdout_validated):
+        return False, f"config_kept_experimental({cfg.config_id})"
+    if cfg.accum_dtype != "float32" or cfg.workspace_dtype != "float32":
+        return False, "non_fp32_accum_or_workspace"
+    if cfg.config_id not in PROMOTION_CANDIDATE_DECODE_RULES:
+        return False, f"config_kept_experimental({cfg.config_id})"
+    rule = PROMOTION_CANDIDATE_DECODE_RULES[cfg.config_id]
+    if bh < rule.min_bh:
+        return False, f"bh_below_min(bh={bh},min_bh={rule.min_bh})"
+    if device_profile.compute_capability < cfg.min_compute_capability:
+        return False, f"device_cc_below_min({device_profile.compute_capability})"
+    if cfg.static_smem_bytes > device_profile.max_static_smem_per_block:
+        return False, f"smem_exceeds_limit({cfg.static_smem_bytes})"
+    return True, f"eligible({cfg.config_id});{rule.caveat}"

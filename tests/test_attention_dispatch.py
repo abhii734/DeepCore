@@ -583,3 +583,167 @@ def test_registry_metadata_matches_live_nvrtc_attributes_on_gpu():
         assert int(attrs["local_size_bytes"]) == cfg.local_bytes
         if profile.arch_name == cfg.target_arch:
             assert int(attrs["num_regs"]) == cfg.regs_per_thread
+
+
+def test_causal_offset_validation_and_semantics_cpu():
+    from typing import Any, cast
+
+    import numpy as np
+
+    from deepcore import GraphValidationError
+    from deepcore.backends.attention_registry import dispatch_attention
+    from deepcore.evaluate import evaluate_graph
+
+    rng = np.random.default_rng(20261223)
+
+    # None vs explicit 0: identical numerical output, distinct IR attr & dispatch field.
+    q = rng.normal(0.0, 0.5, (1, 2, 5, 32)).astype(np.float32)
+    k = rng.normal(0.0, 0.5, (1, 2, 9, 32)).astype(np.float32)
+    v = rng.normal(0.0, 0.5, (1, 2, 9, 32)).astype(np.float32)
+    b_none = GraphBuilder()
+    g_none = b_none.build(
+        b_none.attention(
+            b_none.input("q", q.shape),
+            b_none.input("k", k.shape),
+            b_none.input("v", v.shape),
+            causal=True,
+            name="attn",
+        )
+    )
+    b_zero = GraphBuilder()
+    g_zero = b_zero.build(
+        b_zero.attention(
+            b_zero.input("q", q.shape),
+            b_zero.input("k", k.shape),
+            b_zero.input("v", v.shape),
+            causal=True,
+            causal_offset=0,
+            name="attn",
+        )
+    )
+    assert "causal_offset" not in g_none.node("attn").attrs
+    assert g_zero.node("attn").attrs["causal_offset"] == 0
+    assert dispatch_attention(g_none, g_none.node("attn")).causal_offset is None
+    assert dispatch_attention(g_zero, g_zero.node("attn")).causal_offset == 0
+    np.testing.assert_array_equal(
+        evaluate_graph(g_none, {"q": q, "k": k, "v": v})["attn"],
+        evaluate_graph(g_zero, {"q": q, "k": k, "v": v})["attn"],
+    )
+
+    # Square causal, single-token KV-cache decode, chunked prefill, and empty keys.
+    for shape_q, shape_k, offset in [
+        ((1, 2, 7, 32), (1, 2, 7, 32), 0),
+        ((1, 2, 1, 32), (1, 2, 19, 32), 18),
+        ((1, 2, 4, 32), (1, 2, 16, 32), 12),
+        ((1, 2, 3, 32), (1, 2, 0, 32), 5),
+        ((1, 2, 0, 32), (1, 2, 9, 32), 2_147_483_647),
+        ((1, 2, 5, 32), (1, 2, 9, 32), 2_147_483_647 - 4),
+    ]:
+        gb = GraphBuilder()
+        g = gb.build(
+            gb.attention(
+                gb.input("q", shape_q),
+                gb.input("k", shape_k),
+                gb.input("v", shape_k),
+                causal=True,
+                causal_offset=offset,
+                name="attn",
+            )
+        )
+        qh = rng.normal(0.0, 0.5, shape_q).astype(np.float32)
+        kh = rng.normal(0.0, 0.5, shape_k).astype(np.float32)
+        vh = rng.normal(0.0, 0.5, shape_k).astype(np.float32)
+        out = evaluate_graph(g, {"q": qh, "k": kh, "v": vh})["attn"]
+        assert out.shape == shape_q
+        if shape_k[2] == 0:
+            np.testing.assert_array_equal(out, np.zeros(shape_q, dtype=np.float32))
+        elif shape_q[2] == 1 and offset == shape_k[2] - 1:
+            # Attending to all keys equals non-causal attention for that single query.
+            gb_nc = GraphBuilder()
+            g_nc = gb_nc.build(
+                gb_nc.attention(
+                    gb_nc.input("q", shape_q),
+                    gb_nc.input("k", shape_k),
+                    gb_nc.input("v", shape_k),
+                    causal=False,
+                    name="attn",
+                )
+            )
+            np.testing.assert_allclose(
+                out, evaluate_graph(g_nc, {"q": qh, "k": kh, "v": vh})["attn"], rtol=0, atol=0
+            )
+
+    # Reject negative, bool, non-int, and overflow offsets.
+    for bad_offset, sq in [
+        (-1, 4),
+        (True, 4),
+        (False, 4),
+        (1.5, 4),
+        ("2", 4),
+        (2_147_483_648, 0),
+        (2_147_483_647 - 3, 5),
+    ]:
+        gb_bad = GraphBuilder()
+        with pytest.raises(GraphValidationError):
+            gb_bad.attention(
+                gb_bad.input("q", (1, 1, sq, 32)),
+                gb_bad.input("k", (1, 1, 8, 32)),
+                gb_bad.input("v", (1, 1, 8, 32)),
+                causal=True,
+                causal_offset=cast(Any, bad_offset),
+            )
+
+
+@pytest.mark.cuda
+def test_causal_offset_cuda_parity_across_precisions():
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
+
+    import numpy as np
+
+    from deepcore import compile_graph
+    from deepcore.evaluate import evaluate_graph
+
+    rng = np.random.default_rng(20261224)
+    cases = [
+        ("decode_full", (1, 2, 1, 64), (1, 2, 97, 64), 96),
+        ("decode_zero", (1, 2, 1, 64), (1, 2, 97, 64), 0),
+        ("chunked_prefill", (1, 2, 7, 128), (1, 2, 97, 128), 50),
+        ("boundary_offset", (1, 2, 5, 32), (1, 2, 33, 32), 2_147_483_647 - 4),
+        ("empty_keys", (1, 2, 3, 64), (1, 2, 0, 64), 10),
+    ]
+    modes = [
+        (DType.FLOAT32, "fp32", 2e-4),
+        (DType.FLOAT32, "tf32", 1e-3),
+        (DType.FLOAT32, "fp16", 1e-3),
+        (DType.FLOAT16, None, 3e-3),
+    ]
+    for _name, q_shape, k_shape, offset in cases:
+        for dt, prec, tol in modes:
+            np_dt = np.float16 if dt is DType.FLOAT16 else np.float32
+            qh = rng.normal(0.0, 0.5, q_shape).astype(np_dt)
+            kh = rng.normal(0.0, 0.5, k_shape).astype(np_dt)
+            vh = rng.normal(0.0, 0.5, k_shape).astype(np_dt)
+            gb = GraphBuilder()
+            g = gb.build(
+                gb.attention(
+                    gb.input("q", q_shape, dtype=dt),
+                    gb.input("k", k_shape, dtype=dt),
+                    gb.input("v", k_shape, dtype=dt),
+                    causal=True,
+                    causal_offset=offset,
+                    precision=prec,
+                    name="attn",
+                )
+            )
+            exp = evaluate_graph(g, {"q": qh, "k": kh, "v": vh})["attn"]
+            be = compile_graph(g, backend="cuda", optimize=True)
+            act = cp.asnumpy(be.run({"q": qh, "k": kh, "v": vh})["attn"])
+            assert act.dtype == np_dt
+            np.testing.assert_allclose(
+                act.astype(np.float32), exp.astype(np.float32), rtol=tol, atol=tol
+            )
