@@ -13,6 +13,7 @@ from ..ir import Graph, Op
 from ..memory import MemoryPlan, plan_memory
 from .cuda_codegen import (
     CUSTOM_KERNEL_OPS,
+    attention_launch_params,
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
@@ -57,6 +58,13 @@ class CudaBackend:
         if matmul_mode != "cublas":
             custom_ops.add(Op.MATMUL)
         if any(node.op in custom_ops for node in graph.nodes):
+            if "mma.sync." in self.source:
+                cc = int(self.cp.cuda.Device().compute_capability)
+                if cc < 80:
+                    raise RuntimeError(
+                        "CUDA Tensor Core attention ('tf32'/'fp16') requires Compute Capability >= 8.0, "
+                        f"got sm_{cc}"
+                    )
             self._module = self.cp.RawModule(code=self.source, options=("--std=c++11",))
             self._kernels = {
                 node.id: self._module.get_function(cuda_kernel_name(node.id))
@@ -157,6 +165,25 @@ class CudaBackend:
             return self._launch_slice_kernel(node, values, out)
         if node.op is Op.SUM:
             return self._launch_sum_kernel(node, values, out)
+        if node.op is Op.ATTENTION:
+            q, k, v = values[node.inputs[0]], values[node.inputs[1]], values[node.inputs[2]]
+            for tensor_name, arr in (("q", q), ("k", k), ("v", v)):
+                if not arr.flags.c_contiguous:
+                    raise ValueError(f"CUDA attention requires C-contiguous {tensor_name} tensor")
+            if max(q.size, k.size, v.size, out.size) > np.iinfo(np.int32).max:
+                raise OverflowError("Generated CUDA attention kernels require < 2^31 elements")
+            grid, block, bh, sq, sk, scale_bits = attention_launch_params(self.graph, node)
+            if grid[0] == 0 or grid[1] == 0:
+                return out
+            if sk == 0:
+                out.fill(0)
+                return out
+            self._kernels[node.id](
+                grid,
+                block,
+                (q, k, v, out, np.int32(bh), np.int32(sq), np.int32(sk), np.int32(scale_bits)),
+            )
+            return out
         operands = [values[input_id] for input_id in node.inputs]
         binary_ops = {
             Op.ADD: cp.add,

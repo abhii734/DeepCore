@@ -184,5 +184,23 @@ class GraphBuilder:
         inputs = tuple(item for item in (value, scale, bias) if item is not None)
         return self._insert(Op.LAYERNORM, inputs, {"axis": axis, "eps": float(eps)}, name)
 
+    def attention(
+        self,
+        query: str,
+        key: str,
+        value: str,
+        *,
+        causal: bool = False,
+        scale: float | None = None,
+        precision: str | None = None,
+        name: str | None = None,
+    ) -> str:
+        attrs: dict[str, Any] = {"causal": causal}
+        if scale is not None:
+            attrs["scale"] = float(scale)
+        if precision is not None:
+            attrs["precision"] = precision
+        return self._insert(Op.ATTENTION, (query, key, value), attrs, name)
+
     def build(self, *outputs: str) -> Graph:
         return Graph(self._nodes, outputs)

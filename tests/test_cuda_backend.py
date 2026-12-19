@@ -252,3 +252,186 @@ def test_cuda_tiled_reg_handles_misaligned_device_pointers():
 
     backend._execute(graph.node("c"), {"a": a_view, "b": b_view}, c_view)
     np.testing.assert_allclose(cp.asnumpy(c_view), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("d", [32, 64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_cuda_fused_attention_matches_fp64_numpy_and_edges(d, causal):
+    from deepcore import GraphBuilder
+    from deepcore.backends.cuda import CudaBackend
+
+    rng = np.random.default_rng(1400 + d + (1 if causal else 0))
+    for sq, sk in [(1, 1), (17, 19), (65, 33), (131, 97)]:
+        builder = GraphBuilder()
+        q = builder.input("q", (2, 3, sq, d))
+        k = builder.input("k", (2, 3, sk, d))
+        v = builder.input("v", (2, 3, sk, d))
+        graph = builder.build(builder.attention(q, k, v, causal=causal, name="attn"))
+        inputs = {
+            "q": rng.normal(0.0, 0.5, size=(2, 3, sq, d)).astype(np.float32),
+            "k": rng.normal(0.0, 0.5, size=(2, 3, sk, d)).astype(np.float32),
+            "v": rng.normal(0.0, 0.5, size=(2, 3, sk, d)).astype(np.float32),
+        }
+        expected = evaluate_graph(graph, inputs)["attn"]
+        backend = compile_graph(graph, backend="cuda", optimize=True)
+        assert isinstance(backend, CudaBackend)
+        # Verify planned buffers remain O(B*H*Sq*d), never O(B*H*Sq*Sk)
+        assert backend.memory_plan.planned_bytes == inputs["q"].nbytes
+        actual = as_host(backend.run(inputs))["attn"]
+        np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
+
+    # Empty & zero-K/all-masked cases
+    for b, h, sq, sk in [(0, 2, 8, 8), (2, 2, 0, 8), (2, 2, 17, 0)]:
+        eb = GraphBuilder()
+        eq = eb.input("q", (b, h, sq, d))
+        ek = eb.input("k", (b, h, sk, d))
+        ev = eb.input("v", (b, h, sk, d))
+        eg = eb.build(eb.attention(eq, ek, ev, causal=causal, name="attn"))
+        e_in = {
+            "q": np.empty((b, h, sq, d), dtype=np.float32),
+            "k": np.empty((b, h, sk, d), dtype=np.float32),
+            "v": np.empty((b, h, sk, d), dtype=np.float32),
+        }
+        np.testing.assert_array_equal(
+            as_host(compile_graph(eg, backend="cuda").run(e_in))["attn"],
+            evaluate_graph(eg, e_in)["attn"],
+        )
+
+
+def test_cuda_fused_attention_misaligned_and_strided_handling():
+    from typing import cast
+
+    from deepcore import GraphBuilder
+    from deepcore.backends.cuda import CudaBackend
+
+    rng = np.random.default_rng(1515)
+    b, h, sq, sk, d = 2, 2, 65, 67, 64
+    builder = GraphBuilder()
+    q = builder.input("q", (b, h, sq, d))
+    k = builder.input("k", (b, h, sk, d))
+    v = builder.input("v", (b, h, sk, d))
+    graph = builder.build(builder.attention(q, k, v, name="attn"))
+    backend = cast(CudaBackend, compile_graph(graph, backend="cuda"))
+
+    q_h = rng.normal(0.0, 0.5, size=(b, h, sq, d)).astype(np.float32)
+    k_h = rng.normal(0.0, 0.5, size=(b, h, sk, d)).astype(np.float32)
+    v_h = rng.normal(0.0, 0.5, size=(b, h, sk, d)).astype(np.float32)
+    expected = evaluate_graph(graph, {"q": q_h, "k": k_h, "v": v_h})["attn"]
+
+    q_raw = cp.empty(q_h.size + 1, dtype=cp.float32)
+    k_raw = cp.empty(k_h.size + 1, dtype=cp.float32)
+    v_raw = cp.empty(v_h.size + 1, dtype=cp.float32)
+    q_view = q_raw[1:].reshape(b, h, sq, d)
+    k_view = k_raw[1:].reshape(b, h, sk, d)
+    v_view = v_raw[1:].reshape(b, h, sk, d)
+    q_view[...] = cp.asarray(q_h)
+    k_view[...] = cp.asarray(k_h)
+    v_view[...] = cp.asarray(v_h)
+    assert int(q_view.data.ptr) % 16 != 0
+    actual = as_host(backend.run_device({"q": q_view, "k": k_view, "v": v_view}))["attn"]
+    np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
+
+    non_contig = cp.empty((b, h, sq, d * 2), dtype=cp.float32)[:, :, :, ::2]
+    with pytest.raises(ValueError, match="C-contiguous"):
+        backend.run_device({"q": non_contig, "k": k_view, "v": v_view})
+
+
+@pytest.mark.parametrize("d", [32, 64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("precision", ["tf32", "fp16"])
+def test_cuda_tensor_core_attention_matches_fp64_oracle(d, causal, precision):
+    if int(cp.cuda.Device().compute_capability) < 80:
+        pytest.skip("Tensor Core attention requires Compute Capability >= 8.0")
+
+    from deepcore import GraphBuilder
+    from deepcore.backends.cuda import CudaBackend
+
+    rng = np.random.default_rng(
+        2400 + d + (1 if causal else 0) + (10 if precision == "fp16" else 0)
+    )
+    for sq, sk in [(1, 1), (17, 19), (65, 33), (131, 97)]:
+        builder = GraphBuilder()
+        q = builder.input("q", (2, 3, sq, d))
+        k = builder.input("k", (2, 3, sk, d))
+        v = builder.input("v", (2, 3, sk, d))
+        graph = builder.build(
+            builder.attention(q, k, v, causal=causal, precision=precision, name="attn")
+        )
+        inputs = {
+            "q": rng.normal(0.0, 0.5, size=(2, 3, sq, d)).astype(np.float32),
+            "k": rng.normal(0.0, 0.5, size=(2, 3, sk, d)).astype(np.float32),
+            "v": rng.normal(0.0, 0.5, size=(2, 3, sk, d)).astype(np.float32),
+        }
+        expected = evaluate_graph(graph, inputs)["attn"]
+        backend = compile_graph(graph, backend="cuda", optimize=True)
+        assert isinstance(backend, CudaBackend)
+        assert backend.memory_plan.planned_bytes == inputs["q"].nbytes
+        actual = as_host(backend.run(inputs))["attn"]
+        np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
+
+    for b, h, sq, sk in [(0, 2, 8, 8), (2, 2, 0, 8), (2, 2, 17, 0)]:
+        eb = GraphBuilder()
+        eq = eb.input("q", (b, h, sq, d))
+        ek = eb.input("k", (b, h, sk, d))
+        ev = eb.input("v", (b, h, sk, d))
+        eg = eb.build(eb.attention(eq, ek, ev, causal=causal, precision=precision, name="attn"))
+        e_in = {
+            "q": np.empty((b, h, sq, d), dtype=np.float32),
+            "k": np.empty((b, h, sk, d), dtype=np.float32),
+            "v": np.empty((b, h, sk, d), dtype=np.float32),
+        }
+        np.testing.assert_array_equal(
+            as_host(compile_graph(eg, backend="cuda").run(e_in))["attn"],
+            evaluate_graph(eg, e_in)["attn"],
+        )
+
+
+def test_cuda_fp16_io_tensor_core_attention_and_misaligned():
+    if int(cp.cuda.Device().compute_capability) < 80:
+        pytest.skip("Tensor Core attention requires Compute Capability >= 8.0")
+
+    from typing import cast
+
+    from deepcore import DType, GraphBuilder
+    from deepcore.backends.cuda import CudaBackend
+
+    rng = np.random.default_rng(2626)
+    for d in (32, 64, 128):
+        for causal in (False, True):
+            builder = GraphBuilder()
+            q = builder.input("q", (2, 2, 65, d), dtype=DType.FLOAT16)
+            k = builder.input("k", (2, 2, 67, d), dtype=DType.FLOAT16)
+            v = builder.input("v", (2, 2, 67, d), dtype=DType.FLOAT16)
+            graph = builder.build(builder.attention(q, k, v, causal=causal, name="attn"))
+            inputs = {
+                "q": rng.normal(0.0, 0.5, size=(2, 2, 65, d)).astype(np.float16),
+                "k": rng.normal(0.0, 0.5, size=(2, 2, 67, d)).astype(np.float16),
+                "v": rng.normal(0.0, 0.5, size=(2, 2, 67, d)).astype(np.float16),
+            }
+            expected = evaluate_graph(graph, inputs)["attn"]
+            backend = cast(CudaBackend, compile_graph(graph, backend="cuda"))
+            assert backend.memory_plan.planned_bytes == inputs["q"].nbytes
+            actual = as_host(backend.run(inputs))["attn"]
+            assert actual.dtype == np.float16
+            np.testing.assert_allclose(
+                actual.astype(np.float32), expected.astype(np.float32), rtol=3e-3, atol=3e-3
+            )
+
+            # Misaligned slice fallback check
+            if d == 128 and not causal:
+                q_raw = cp.empty(inputs["q"].size + 1, dtype=cp.float16)
+                k_raw = cp.empty(inputs["k"].size + 1, dtype=cp.float16)
+                v_raw = cp.empty(inputs["v"].size + 1, dtype=cp.float16)
+                q_view = q_raw[1:].reshape(inputs["q"].shape)
+                k_view = k_raw[1:].reshape(inputs["k"].shape)
+                v_view = v_raw[1:].reshape(inputs["v"].shape)
+                q_view[...] = cp.asarray(inputs["q"])
+                k_view[...] = cp.asarray(inputs["k"])
+                v_view[...] = cp.asarray(inputs["v"])
+                assert int(q_view.data.ptr) % 16 != 0
+                actual_mis = as_host(backend.run_device({"q": q_view, "k": k_view, "v": v_view}))[
+                    "attn"
+                ]
+                np.testing.assert_allclose(
+                    actual_mis.astype(np.float32), expected.astype(np.float32), rtol=3e-3, atol=3e-3
+                )

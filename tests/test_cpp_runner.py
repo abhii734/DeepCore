@@ -199,3 +199,75 @@ def test_cpp_runner_executes_mlp_on_gpu_and_matches_numpy(tmp_path):
         np.testing.assert_allclose(
             auto_result.outputs[name], auto_expected[name], rtol=2e-4, atol=2e-5
         )
+
+
+@pytest.mark.cuda
+def test_cpp_runner_executes_fused_attention_on_gpu(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
+    if find_cxx_compiler() is None or find_nvrtc_library() is None:
+        pytest.skip("C++20 compiler or NVRTC shared library unavailable")
+
+    rng = np.random.default_rng(888)
+    for d, causal in ((32, False), (64, True), (128, False)):
+        builder = GraphBuilder()
+        q = builder.input("q", (2, 4, 131, d))
+        k = builder.input("k", (2, 4, 97, d))
+        v = builder.input("v", (2, 4, 97, d))
+        graph = builder.build(builder.attention(q, k, v, causal=causal, name="attn"))
+        inputs = {
+            "q": rng.normal(0.0, 0.5, (2, 4, 131, d)).astype(np.float32),
+            "k": rng.normal(0.0, 0.5, (2, 4, 97, d)).astype(np.float32),
+            "v": rng.normal(0.0, 0.5, (2, 4, 97, d)).astype(np.float32),
+        }
+        expected = evaluate_graph(graph, inputs)["attn"]
+        res = run_cpp_plan(graph, inputs, tmp_path / f"attn_{d}_{causal}", warmup=2, repeat=5)
+        assert res.ops_executed == 1
+        assert res.buffers_allocated == 1
+        np.testing.assert_allclose(res.outputs["attn"], expected, rtol=2e-4, atol=2e-4)
+
+    if int(cp.cuda.Device().compute_capability) >= 80:
+        from deepcore import DType
+
+        for precision in ("tf32", "fp16"):
+            b_tc = GraphBuilder()
+            q = b_tc.input("q", (2, 4, 131, 128))
+            k = b_tc.input("k", (2, 4, 97, 128))
+            v = b_tc.input("v", (2, 4, 97, 128))
+            g_tc = b_tc.build(b_tc.attention(q, k, v, precision=precision, name="attn"))
+            in_tc = {
+                "q": rng.normal(0.0, 0.5, (2, 4, 131, 128)).astype(np.float32),
+                "k": rng.normal(0.0, 0.5, (2, 4, 97, 128)).astype(np.float32),
+                "v": rng.normal(0.0, 0.5, (2, 4, 97, 128)).astype(np.float32),
+            }
+            exp_tc = evaluate_graph(g_tc, in_tc)["attn"]
+            res_tc = run_cpp_plan(
+                g_tc, in_tc, tmp_path / f"attn_tc_{precision}", warmup=2, repeat=5
+            )
+            assert res_tc.ops_executed == 1
+            np.testing.assert_allclose(res_tc.outputs["attn"], exp_tc, rtol=1e-3, atol=1e-3)
+
+        b_h16 = GraphBuilder()
+        qh = b_h16.input("q", (2, 4, 131, 128), dtype=DType.FLOAT16)
+        kh = b_h16.input("k", (2, 4, 97, 128), dtype=DType.FLOAT16)
+        vh = b_h16.input("v", (2, 4, 97, 128), dtype=DType.FLOAT16)
+        g_h16 = b_h16.build(b_h16.attention(qh, kh, vh, name="attn"))
+        in_h16 = {
+            "q": rng.normal(0.0, 0.5, (2, 4, 131, 128)).astype(np.float16),
+            "k": rng.normal(0.0, 0.5, (2, 4, 97, 128)).astype(np.float16),
+            "v": rng.normal(0.0, 0.5, (2, 4, 97, 128)).astype(np.float16),
+        }
+        exp_h16 = evaluate_graph(g_h16, in_h16)["attn"]
+        res_h16 = run_cpp_plan(g_h16, in_h16, tmp_path / "attn_tc_fp16io", warmup=2, repeat=5)
+        assert res_h16.ops_executed == 1
+        assert res_h16.outputs["attn"].dtype == np.float16
+        np.testing.assert_allclose(
+            res_h16.outputs["attn"].astype(np.float32),
+            exp_h16.astype(np.float32),
+            rtol=3e-3,
+            atol=3e-3,
+        )

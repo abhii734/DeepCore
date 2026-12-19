@@ -91,7 +91,7 @@ The NumPy `FUSED` fallback executes nested operations in order and writes only t
 
 ## 6. CUDA generation and execution
 
-`cuda_codegen.py` emits CUDA C++ kernels for fused elementwise regions, warp-shuffle/shared-memory reductions (`sum`, `softmax`, `layernorm`), and custom rank-2 GEMM (`naive`, `16x16` `tiled`, adaptive Stage 1D `64x64`/`4x4` + Stage 1E `128x64`/`8x8` `GROUP_M = 4` `tiled_reg`, and empirical-oracle shape-aware `auto`). Elementwise fused kernels use a grid-stride loop so any supported output size can be handled with a bounded grid.
+`cuda_codegen.py` emits CUDA C++ kernels for fused elementwise regions, warp-shuffle/shared-memory reductions (`sum`, `softmax`, `layernorm`), tiled online-softmax FP32 forward attention (`attention`, `d ∈ {32, 64, 128}`), and custom rank-2 GEMM (`naive`, `16x16` `tiled`, adaptive Stage 1D `64x64`/`4x4` + Stage 1E `128x64`/`8x8` `GROUP_M = 4` `tiled_reg`, and empirical-oracle shape-aware `auto`). Elementwise fused kernels use a grid-stride loop so any supported output size can be handled with a bounded grid.
 
 For each output coordinate, the generator maps the linear output index back to coordinates. An external input uses trailing-axis broadcasting:
 
@@ -131,4 +131,4 @@ DeepCore also includes a standalone **C++20 CUDA Driver + NVRTC host runner** (`
 
 ## 8. Deliberate boundaries
 
-The present architecture does not attempt automatic differentiation, dynamic shape symbolic reasoning, Tensor Core (`WMMA`/`MMA`) GEMM, convolution, attention, multi-GPU scheduling, or distributed execution. FP32 GEMM `tiled_reg` uses 2-stage software pipelining with `4×4` register blocking (`64×64` CTA) for general shapes and switches via `_use_large_fp32_tiled_reg` (`M >= 512, N >= 256, K >= 256, grid_128x64 >= 32`) to a `128×64` CTA / `8×8` register-blocked `GROUP_M = 4` swizzled kernel, while FP64 keeps unvectorized `tiled_reg` / `tiled` / `naive`. Adding any new capability without preserving the existing correctness contracts would reduce, rather than increase, the project's technical credibility.
+The present architecture does not attempt automatic differentiation, dynamic shape symbolic reasoning, Tensor Core (`WMMA`/`MMA`) GEMM or attention, convolution, multi-GPU scheduling, or distributed execution. FP32 attention (`Op.ATTENTION`) supports C-contiguous `(B, H, S, d)` tensors (`d ∈ {32, 64, 128}`, causal/non-causal). FP32 GEMM `tiled_reg` uses 2-stage software pipelining with `4×4` register blocking (`64×64` CTA) for general shapes and switches via `_use_large_fp32_tiled_reg` (`M >= 512, N >= 256, K >= 256, grid_128x64 >= 32`) to a `128×64` CTA / `8×8` register-blocked `GROUP_M = 4` swizzled kernel, while FP64 keeps unvectorized `tiled_reg` / `tiled` / `naive`. Adding any new capability without preserving the existing correctness contracts would reduce, rather than increase, the project's technical credibility.

@@ -27,6 +27,8 @@ benchmarks/results/*.json
 !benchmarks/results/phase1-*.json
 !benchmarks/results/stage1d-*.json
 !benchmarks/results/stage1e-*.json
+!benchmarks/results/stage1f-*.json
+!benchmarks/results/stage1g-*.json
 benchmarks/results/*.ncu-rep
 
 # Generated CUDA output

@@ -46,6 +46,7 @@ struct CudaApi {
 
   CUresult (*cuInit)(unsigned int) = nullptr;
   CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+  CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
   CUresult (*cuDeviceGetName)(char*, int, CUdevice) = nullptr;
   CUresult (*cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
   CUresult (*cuDevicePrimaryCtxRelease)(CUdevice) = nullptr;
@@ -145,6 +146,7 @@ struct CudaApi {
 
     load_sym(nvcuda_lib, "cuInit", cuInit);
     load_sym(nvcuda_lib, "cuDeviceGet", cuDeviceGet);
+    load_sym(nvcuda_lib, "cuDeviceGetAttribute", cuDeviceGetAttribute);
     load_sym(nvcuda_lib, "cuDeviceGetName", cuDeviceGetName);
     load_sym(nvcuda_lib, "cuDevicePrimaryCtxRetain", cuDevicePrimaryCtxRetain);
     load_sym(nvcuda_lib, "cuDevicePrimaryCtxRelease", cuDevicePrimaryCtxRelease);
@@ -370,6 +372,17 @@ int main(int argc, char** argv) {
         "nvrtcCreateProgram");
 
     std::vector<const char*> compile_opts = {"--std=c++11"};
+    if (source.find("mma.sync.") != std::string::npos) {
+      int cc_major = 0;
+      check_cu(
+          api.cuDeviceGetAttribute(&cc_major, 75, device),
+          "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)");
+      if (cc_major < 8) {
+        throw std::runtime_error(
+            "CUDA Tensor Core attention kernels require Compute Capability >= 8.0");
+      }
+      compile_opts.push_back("--gpu-architecture=compute_80");
+    }
     std::string include_flag;
     if (!cuda_include.empty()) {
       include_flag = "-I" + cuda_include;

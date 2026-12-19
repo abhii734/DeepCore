@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 
 from ..ir import DType, Graph, GraphValidationError, Node, Op, TensorType
 
@@ -350,7 +351,1144 @@ def _emit_sum_kernel(graph: Graph, node: Node) -> list[str]:
     return lines
 
 
-CUSTOM_KERNEL_OPS = frozenset({Op.FUSED, Op.SOFTMAX, Op.LAYERNORM, Op.SUM})
+def attention_kernel_config(d: int) -> tuple[int, int, int, bool]:
+    """Return calibrated (Br, Bc, num_warps, use_xor_swizzle) for RTX 2050 Stage 1F attention."""
+
+    if d == 32:
+        return (32, 64, 4, False)
+    if d == 64:
+        return (64, 64, 8, True)
+    if d == 128:
+        return (32, 32, 8, True)
+    raise ValueError(f"CUDA attention supports head dimension d in {{32, 64, 128}}, got {d}")
+
+
+def attention_precision(graph: Graph, node: Node) -> str:
+    """Return resolved attention precision mode ('fp32', 'tf32', or 'fp16') for an ATTENTION node."""
+
+    q_dtype = graph.node(node.inputs[0]).output_type.dtype
+    default = "fp16" if q_dtype is DType.FLOAT16 else "fp32"
+    precision = str(node.attrs.get("precision", default))
+    if precision not in {"fp32", "tf32", "fp16"}:
+        raise ValueError(f"Unsupported CUDA attention precision {precision!r}")
+    if q_dtype is DType.FLOAT16 and precision != "fp16":
+        raise ValueError("float16 CUDA attention requires precision='fp16'")
+    if q_dtype not in {DType.FLOAT32, DType.FLOAT16}:
+        raise NotImplementedError(
+            f"CUDA fused attention supports float32/float16 inputs, got {q_dtype.value}"
+        )
+    return precision
+
+
+def attention_tc_kernel_config(d: int, precision: str) -> tuple[int, int, int, bool]:
+    """Return frozen Stage 1G (Br, Bc, num_warps, separate_kv) for Tensor Core attention on RTX 2050."""
+
+    if d not in {32, 64, 128}:
+        raise ValueError(f"CUDA attention supports head dimension d in {{32, 64, 128}}, got {d}")
+    if precision == "tf32":
+        if d == 32:
+            return (64, 64, 4, False)
+        return (64, 16, 4, False)
+    if precision == "fp16":
+        if d == 32:
+            return (64, 64, 4, True)
+        if d == 64:
+            return (64, 64, 4, False)
+        return (64, 16, 4, False)
+    raise ValueError(f"Expected Tensor Core precision 'tf32' or 'fp16', got {precision!r}")
+
+
+def attention_launch_params(
+    graph: Graph, node: Node
+) -> tuple[tuple[int, int], tuple[int, int], int, int, int, int]:
+    """Return ((grid_x, grid_y), (block_x, 1), bh, sq, sk, scale_bits) for an ATTENTION node."""
+
+    q_type = graph.node(node.inputs[0]).output_type
+    k_type = graph.node(node.inputs[1]).output_type
+    b, h, sq, d = q_type.shape
+    sk = k_type.shape[2]
+    precision = attention_precision(graph, node)
+    if precision == "fp32":
+        br, _bc, num_warps, _swz = attention_kernel_config(d)
+    else:
+        br, _bc, num_warps, _sep = attention_tc_kernel_config(d, precision)
+    scale_attr = node.attrs.get("scale")
+    scale_float = (1.0 / math.sqrt(d)) if scale_attr is None else float(scale_attr)
+    scale_bits = struct.unpack("<i", struct.pack("<f", scale_float))[0]
+    bh = b * h
+    if bh == 0 or sq == 0:
+        return ((0, 0), (num_warps * 32, 1), bh, sq, sk, scale_bits)
+    grid_x = (sq + br - 1) // br
+    return ((grid_x, bh), (num_warps * 32, 1), bh, sq, sk, scale_bits)
+
+
+def _emit_attention_helpers() -> list[str]:
+    return [
+        "__device__ __forceinline__ float _attn_warp_sum_all(float val) {",
+        "  #pragma unroll",
+        "  for (int off = 16; off > 0; off >>= 1) {",
+        "    val += __shfl_xor_sync(0xffffffffu, val, off);",
+        "  }",
+        "  return val;",
+        "}",
+        "",
+        "__device__ __forceinline__ float _attn_warp_max_all(float val) {",
+        "  #pragma unroll",
+        "  for (int off = 16; off > 0; off >>= 1) {",
+        "    val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));",
+        "  }",
+        "  return val;",
+        "}",
+        "",
+    ]
+
+
+def _emit_attention_tc_helpers() -> list[str]:
+    return [
+        "__device__ __forceinline__ unsigned int _attn_f2tf32(float x) {",
+        "  unsigned int r;",
+        '  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));',
+        "  return r;",
+        "}",
+        "",
+        "__device__ __forceinline__ unsigned int _attn_pack_f16x2(float lo, float hi) {",
+        "  unsigned int out;",
+        '  asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));',
+        "  return out;",
+        "}",
+        "",
+        "__device__ __forceinline__ float _attn_grp4_max(float v) {",
+        "  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));",
+        "  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));",
+        "  return v;",
+        "}",
+        "",
+        "__device__ __forceinline__ float _attn_grp4_sum(float v) {",
+        "  v += __shfl_xor_sync(0xffffffffu, v, 1);",
+        "  v += __shfl_xor_sync(0xffffffffu, v, 2);",
+        "  return v;",
+        "}",
+        "",
+    ]
+
+
+def _emit_attention_tf32_kernel(kernel_name: str, d: int, *, causal: bool) -> list[str]:
+    br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "tf32")
+    threads = num_warps * 32
+    d_pad = d + 4
+    n_k_tiles = bc // 8
+    n_v_tiles = d // 8
+    sq_words = br * d_pad
+    sk_words = bc * d_pad
+    sv_words = bc * d_pad
+    if separate_kv:
+        total_words = sq_words + sk_words + sv_words
+        sk_off = sq_words
+        sv_off = sq_words + sk_words
+    else:
+        total_words = sq_words + max(sk_words, sv_words)
+        sk_off = sq_words
+        sv_off = sq_words
+    q_f4_total = (br * d) // 4
+    kv_f4_total = (bc * d) // 4
+    v_load_lines = [
+        f"    for (int idx4 = tid; idx4 < {kv_f4_total}; idx4 += {threads}) {{",
+        f"      const int vc = idx4 / {d // 4};",
+        f"      const int vd4 = (idx4 % {d // 4}) * 4;",
+        "      const int gv = k_start + vc;",
+        "      float4 vv;",
+        "      if (gv < sk) {",
+        f"        const float* vp = &V[kv_base + gv * {d} + vd4];",
+        "        vv = v_vec ? *reinterpret_cast<const float4*>(vp) : make_float4(vp[0], vp[1], vp[2], vp[3]);",
+        "      } else {",
+        "        vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+        "      }",
+        f"      *reinterpret_cast<uint4*>(&sV[vc * {d_pad} + vd4]) =",
+        "          make_uint4(_attn_f2tf32(vv.x), _attn_f2tf32(vv.y), _attn_f2tf32(vv.z), _attn_f2tf32(vv.w));",
+        "    }",
+    ]
+    causal_limit_lines = (
+        [
+            f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
+            "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+            f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
+        ]
+        if causal
+        else [f"  const int num_k_tiles = (sk + {bc - 1}) / {bc};"]
+    )
+    lines = [
+        f'extern "C" __global__ void {kernel_name}(',
+        "    const float* Q, const float* K, const float* V, float* O,",
+        "    int bh, int sq, int sk, int scale_bits) {",
+        f"  __align__(16) __shared__ unsigned int smem[{total_words}];",
+        "  unsigned int* sQ = smem;",
+        f"  unsigned int* sK = smem + {sk_off};",
+        f"  unsigned int* sV = smem + {sv_off};",
+        "  const int bh_idx = blockIdx.y;",
+        f"  const int q_start = blockIdx.x * {br};",
+        "  const int tid = threadIdx.x;",
+        "  if (bh_idx >= bh) return;",
+        "  const float scale = __int_as_float(scale_bits);",
+        f"  const int q_base = bh_idx * sq * {d};",
+        "  if (sk <= 0) {",
+        f"    for (int idx = tid; idx < {br * d}; idx += {threads}) {{",
+        f"      const int qr = idx / {d};",
+        f"      const int qd = idx % {d};",
+        "      const int gq = q_start + qr;",
+        "      if (gq < sq) {",
+        f"        O[q_base + gq * {d} + qd] = 0.0f;",
+        "      }",
+        "    }",
+        "    return;",
+        "  }",
+        f"  const int kv_base = bh_idx * sk * {d};",
+        "  const bool q_vec = (reinterpret_cast<unsigned long long>(Q + q_base) & 15ULL) == 0ULL;",
+        "  const bool k_vec = (reinterpret_cast<unsigned long long>(K + kv_base) & 15ULL) == 0ULL;",
+        "  const bool v_vec = (reinterpret_cast<unsigned long long>(V + kv_base) & 15ULL) == 0ULL;",
+        f"  for (int idx4 = tid; idx4 < {q_f4_total}; idx4 += {threads}) {{",
+        f"    const int qr = idx4 / {d // 4};",
+        f"    const int qd4 = (idx4 % {d // 4}) * 4;",
+        "    const int gq = q_start + qr;",
+        "    float4 qv;",
+        "    if (gq < sq) {",
+        f"      const float* qp = &Q[q_base + gq * {d} + qd4];",
+        "      qv = q_vec ? *reinterpret_cast<const float4*>(qp) : make_float4(qp[0], qp[1], qp[2], qp[3]);",
+        "    } else {",
+        "      qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+        "    }",
+        f"    *reinterpret_cast<uint4*>(&sQ[qr * {d_pad} + qd4]) =",
+        "        make_uint4(_attn_f2tf32(qv.x), _attn_f2tf32(qv.y), _attn_f2tf32(qv.z), _attn_f2tf32(qv.w));",
+        "  }",
+        "  __syncthreads();",
+        "  const int warp_id = tid >> 5;",
+        "  const int lane = tid & 31;",
+        "  const int g = lane >> 2;",
+        "  const int t = lane & 3;",
+        "  const int g_base = lane & ~3;",
+        "  const int q_warp_base = warp_id * 16;",
+        "  const int gq0 = q_start + q_warp_base + g;",
+        "  const int gq1 = gq0 + 8;",
+        "  float m0 = __int_as_float(0xff800000);",
+        "  float m1 = __int_as_float(0xff800000);",
+        "  float l0 = 0.0f;",
+        "  float l1 = 0.0f;",
+        f"  float o_acc[{n_v_tiles}][4];",
+        "  #pragma unroll",
+        f"  for (int nt = 0; nt < {n_v_tiles}; ++nt) {{",
+        "    o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;",
+        "  }",
+        *causal_limit_lines,
+        "  for (int kt = 0; kt < num_k_tiles; ++kt) {",
+        f"    const int k_start = kt * {bc};",
+        f"    const int tile_k = ((sk - k_start) < {bc}) ? (sk - k_start) : {bc};",
+        f"    for (int idx4 = tid; idx4 < {kv_f4_total}; idx4 += {threads}) {{",
+        f"      const int kc = idx4 / {d // 4};",
+        f"      const int kd4 = (idx4 % {d // 4}) * 4;",
+        "      const int gk = k_start + kc;",
+        "      float4 kv;",
+        "      if (gk < sk) {",
+        f"        const float* kp = &K[kv_base + gk * {d} + kd4];",
+        "        kv = k_vec ? *reinterpret_cast<const float4*>(kp) : make_float4(kp[0], kp[1], kp[2], kp[3]);",
+        "      } else {",
+        "        kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+        "      }",
+        f"      *reinterpret_cast<uint4*>(&sK[kc * {d_pad} + kd4]) =",
+        "          make_uint4(_attn_f2tf32(kv.x), _attn_f2tf32(kv.y), _attn_f2tf32(kv.z), _attn_f2tf32(kv.w));",
+        "    }",
+        *(v_load_lines if separate_kv else []),
+        "    __syncthreads();",
+        f"    float s0[{n_k_tiles * 2}];",
+        f"    float s1[{n_k_tiles * 2}];",
+        "    #pragma unroll",
+        f"    for (int j = 0; j < {n_k_tiles * 2}; ++j) {{ s0[j] = 0.0f; s1[j] = 0.0f; }}",
+        "    #pragma unroll 4",
+        f"    for (int kk = 0; kk < {d}; kk += 8) {{",
+        f"      const unsigned int a0 = sQ[(q_warp_base + g) * {d_pad} + kk + t];",
+        f"      const unsigned int a1 = sQ[(q_warp_base + g + 8) * {d_pad} + kk + t];",
+        f"      const unsigned int a2 = sQ[(q_warp_base + g) * {d_pad} + kk + t + 4];",
+        f"      const unsigned int a3 = sQ[(q_warp_base + g + 8) * {d_pad} + kk + t + 4];",
+        "      #pragma unroll",
+        f"      for (int nt = 0; nt < {n_k_tiles}; ++nt) {{",
+        "        const int kn = nt * 8 + g;",
+        f"        const unsigned int b0 = sK[kn * {d_pad} + kk + t];",
+        f"        const unsigned int b1 = sK[kn * {d_pad} + kk + t + 4];",
+        "        asm volatile(",
+        '          "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "',
+        '          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"',
+        '          : "+f"(s0[nt * 2 + 0]), "+f"(s0[nt * 2 + 1]), "+f"(s1[nt * 2 + 0]), "+f"(s1[nt * 2 + 1])',
+        '          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));',
+        "      }",
+        "    }",
+        "    float rmax0 = __int_as_float(0xff800000);",
+        "    float rmax1 = __int_as_float(0xff800000);",
+        "    bool any0 = false;",
+        "    bool any1 = false;",
+        "    #pragma unroll",
+        f"    for (int nt = 0; nt < {n_k_tiles}; ++nt) {{",
+        "      const int c0_j = nt * 8 + t * 2 + 0;",
+        "      const int c1_j = nt * 8 + t * 2 + 1;",
+        "      const int gj0 = k_start + c0_j;",
+        "      const int gj1 = k_start + c1_j;",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        "      any0 = any0 || v0_0 || v0_1;",
+        "      any1 = any1 || v1_0 || v1_1;",
+        "      s0[nt * 2 + 0] = v0_0 ? (s0[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
+        "      s0[nt * 2 + 1] = v0_1 ? (s0[nt * 2 + 1] * scale) : __int_as_float(0xff800000);",
+        "      s1[nt * 2 + 0] = v1_0 ? (s1[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
+        "      s1[nt * 2 + 1] = v1_1 ? (s1[nt * 2 + 1] * scale) : __int_as_float(0xff800000);",
+        "      rmax0 = fmaxf(rmax0, fmaxf(s0[nt * 2 + 0], s0[nt * 2 + 1]));",
+        "      rmax1 = fmaxf(rmax1, fmaxf(s1[nt * 2 + 0], s1[nt * 2 + 1]));",
+        "    }",
+        "    const bool tile_valid0 = _attn_grp4_sum(any0 ? 1.0f : 0.0f) > 0.0f;",
+        "    const bool tile_valid1 = _attn_grp4_sum(any1 ? 1.0f : 0.0f) > 0.0f;",
+        "    const float rmax0_grp = _attn_grp4_max(rmax0);",
+        "    const float rmax1_grp = _attn_grp4_max(rmax1);",
+        "    const float m0_new = tile_valid0 ? fmaxf(m0, rmax0_grp) : m0;",
+        "    const float m1_new = tile_valid1 ? fmaxf(m1, rmax1_grp) : m1;",
+        "    float psum0 = 0.0f, psum1 = 0.0f;",
+        "    #pragma unroll",
+        f"    for (int nt = 0; nt < {n_k_tiles}; ++nt) {{",
+        "      const int c0_j = nt * 8 + t * 2 + 0;",
+        "      const int c1_j = nt * 8 + t * 2 + 1;",
+        "      const int gj0 = k_start + c0_j;",
+        "      const int gj1 = k_start + c1_j;",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        "      const float sv00 = s0[nt * 2 + 0];",
+        "      const float sv01 = s0[nt * 2 + 1];",
+        "      const float sv10 = s1[nt * 2 + 0];",
+        "      const float sv11 = s1[nt * 2 + 1];",
+        "      const float p00 = (tile_valid0 && v0_0 && isfinite(m0_new) && (isfinite(sv00) || sv00 > 0.0f)) ? expf(sv00 - m0_new) : ((tile_valid0 && v0_0 && sv00 == m0_new) ? 1.0f : 0.0f);",
+        "      const float p01 = (tile_valid0 && v0_1 && isfinite(m0_new) && (isfinite(sv01) || sv01 > 0.0f)) ? expf(sv01 - m0_new) : ((tile_valid0 && v0_1 && sv01 == m0_new) ? 1.0f : 0.0f);",
+        "      const float p10 = (tile_valid1 && v1_0 && isfinite(m1_new) && (isfinite(sv10) || sv10 > 0.0f)) ? expf(sv10 - m1_new) : ((tile_valid1 && v1_0 && sv10 == m1_new) ? 1.0f : 0.0f);",
+        "      const float p11 = (tile_valid1 && v1_1 && isfinite(m1_new) && (isfinite(sv11) || sv11 > 0.0f)) ? expf(sv11 - m1_new) : ((tile_valid1 && v1_1 && sv11 == m1_new) ? 1.0f : 0.0f);",
+        "      s0[nt * 2 + 0] = p00; s0[nt * 2 + 1] = p01;",
+        "      s1[nt * 2 + 0] = p10; s1[nt * 2 + 1] = p11;",
+        "      psum0 += p00 + p01;",
+        "      psum1 += p10 + p11;",
+        "    }",
+        "    psum0 = _attn_grp4_sum(psum0);",
+        "    psum1 = _attn_grp4_sum(psum1);",
+        *([] if separate_kv else ["    __syncthreads();", *v_load_lines, "    __syncthreads();"]),
+        "    if (tile_valid0) {",
+        "      const float alpha0 = (l0 > 0.0f && isfinite(m0)) ? expf(m0 - m0_new) : 0.0f;",
+        "      if (alpha0 != 1.0f) {",
+        "        #pragma unroll",
+        f"        for (int nt = 0; nt < {n_v_tiles}; ++nt) {{ o_acc[nt][0] *= alpha0; o_acc[nt][1] *= alpha0; }}",
+        "      }",
+        "      l0 = l0 * alpha0 + psum0;",
+        "      m0 = m0_new;",
+        "    }",
+        "    if (tile_valid1) {",
+        "      const float alpha1 = (l1 > 0.0f && isfinite(m1)) ? expf(m1 - m1_new) : 0.0f;",
+        "      if (alpha1 != 1.0f) {",
+        "        #pragma unroll",
+        f"        for (int nt = 0; nt < {n_v_tiles}; ++nt) {{ o_acc[nt][2] *= alpha1; o_acc[nt][3] *= alpha1; }}",
+        "      }",
+        "      l1 = l1 * alpha1 + psum1;",
+        "      m1 = m1_new;",
+        "    }",
+        "    const int src_lo = g_base + (t >> 1);",
+        "    const int src_hi = g_base + 2 + (t >> 1);",
+        "    #pragma unroll",
+        f"    for (int k_sl = 0; k_sl < {n_k_tiles}; ++k_sl) {{",
+        "      const float p00 = s0[k_sl * 2 + 0], p01 = s0[k_sl * 2 + 1];",
+        "      const float p10 = s1[k_sl * 2 + 0], p11 = s1[k_sl * 2 + 1];",
+        "      const float sh00_lo = __shfl_sync(0xffffffffu, p00, src_lo);",
+        "      const float sh01_lo = __shfl_sync(0xffffffffu, p01, src_lo);",
+        "      const float sh00_hi = __shfl_sync(0xffffffffu, p00, src_hi);",
+        "      const float sh01_hi = __shfl_sync(0xffffffffu, p01, src_hi);",
+        "      const float sh10_lo = __shfl_sync(0xffffffffu, p10, src_lo);",
+        "      const float sh11_lo = __shfl_sync(0xffffffffu, p11, src_lo);",
+        "      const float sh10_hi = __shfl_sync(0xffffffffu, p10, src_hi);",
+        "      const float sh11_hi = __shfl_sync(0xffffffffu, p11, src_hi);",
+        "      const float a0_f = (t & 1) ? sh01_lo : sh00_lo;",
+        "      const float a2_f = (t & 1) ? sh01_hi : sh00_hi;",
+        "      const float a1_f = (t & 1) ? sh11_lo : sh10_lo;",
+        "      const float a3_f = (t & 1) ? sh11_hi : sh10_hi;",
+        "      const unsigned int pa0 = _attn_f2tf32(a0_f), pa1 = _attn_f2tf32(a1_f);",
+        "      const unsigned int pa2 = _attn_f2tf32(a2_f), pa3 = _attn_f2tf32(a3_f);",
+        "      const int v_k0 = k_sl * 8 + t;",
+        "      const int v_k1 = k_sl * 8 + t + 4;",
+        "      #pragma unroll",
+        f"      for (int nt = 0; nt < {n_v_tiles}; ++nt) {{",
+        "        const int vd = nt * 8 + g;",
+        f"        const unsigned int vb0 = sV[v_k0 * {d_pad} + vd];",
+        f"        const unsigned int vb1 = sV[v_k1 * {d_pad} + vd];",
+        "        asm volatile(",
+        '          "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "',
+        '          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"',
+        '          : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])',
+        '          : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1));',
+        "      }",
+        "    }",
+        "    __syncthreads();",
+        "  }",
+        "  const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;",
+        "  const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;",
+        "  #pragma unroll",
+        f"  for (int nt = 0; nt < {n_v_tiles}; ++nt) {{",
+        "    const int d0 = nt * 8 + t * 2;",
+        "    if (gq0 < sq) {",
+        f"      O[q_base + gq0 * {d} + d0 + 0] = o_acc[nt][0] * inv0;",
+        f"      O[q_base + gq0 * {d} + d0 + 1] = o_acc[nt][1] * inv0;",
+        "    }",
+        "    if (gq1 < sq) {",
+        f"      O[q_base + gq1 * {d} + d0 + 0] = o_acc[nt][2] * inv1;",
+        f"      O[q_base + gq1 * {d} + d0 + 1] = o_acc[nt][3] * inv1;",
+        "    }",
+        "  }",
+        "}",
+        "",
+    ]
+    return lines
+
+
+def _emit_attention_fp16_kernel(
+    kernel_name: str, d: int, *, causal: bool, fp16_io: bool
+) -> list[str]:
+    br, bc, num_warps, separate_kv = attention_tc_kernel_config(d, "fp16")
+    threads = num_warps * 32
+    d_pad = d + 8
+    d_u32_stride = d_pad // 2
+    n_k16_tiles = bc // 16
+    n_s8_tiles = bc // 8
+    n_v8_tiles = d // 8
+    sq_u16 = br * d_pad
+    sk_u16 = bc * d_pad
+    sv_u16 = bc * d_pad
+    if separate_kv:
+        total_u32 = (sq_u16 + sk_u16 + sv_u16) // 2
+        sk_off_u32 = sq_u16 // 2
+        sv_off_u32 = (sq_u16 + sk_u16) // 2
+    else:
+        total_u32 = (sq_u16 + max(sk_u16, sv_u16)) // 2
+        sk_off_u32 = sq_u16 // 2
+        sv_off_u32 = sq_u16 // 2
+
+    in_ptr = "const unsigned short*" if fp16_io else "const float*"
+    out_ptr = "unsigned short*" if fp16_io else "float*"
+    if fp16_io:
+        q_load_lines = [
+            f"  for (int idx8 = tid; idx8 < {(br * d) // 8}; idx8 += {threads}) {{",
+            f"    const int qr = idx8 / {d // 8};",
+            f"    const int qd8 = (idx8 % {d // 8}) * 8;",
+            "    const int gq = q_start + qr;",
+            f"    uint4 v4 = (gq < sq && q_vec) ? *reinterpret_cast<const uint4*>(&Q[q_base + gq * {d} + qd8])",
+            "                                  : make_uint4(0u, 0u, 0u, 0u);",
+            "    if (gq < sq && !q_vec) {",
+            f"      const unsigned short* qp = &Q[q_base + gq * {d} + qd8];",
+            "      v4.x = static_cast<unsigned int>(qp[0]) | (static_cast<unsigned int>(qp[1]) << 16);",
+            "      v4.y = static_cast<unsigned int>(qp[2]) | (static_cast<unsigned int>(qp[3]) << 16);",
+            "      v4.z = static_cast<unsigned int>(qp[4]) | (static_cast<unsigned int>(qp[5]) << 16);",
+            "      v4.w = static_cast<unsigned int>(qp[6]) | (static_cast<unsigned int>(qp[7]) << 16);",
+            "    }",
+            f"    *reinterpret_cast<uint4*>(&sQ_u32[qr * {d_u32_stride} + (qd8 >> 1)]) = v4;",
+            "  }",
+        ]
+        k_load_lines = [
+            f"    for (int idx8 = tid; idx8 < {(bc * d) // 8}; idx8 += {threads}) {{",
+            f"      const int kc = idx8 / {d // 8};",
+            f"      const int kd8 = (idx8 % {d // 8}) * 8;",
+            "      const int gk = k_start + kc;",
+            f"      uint4 v4 = (gk < sk && k_vec) ? *reinterpret_cast<const uint4*>(&K[kv_base + gk * {d} + kd8])",
+            "                                    : make_uint4(0u, 0u, 0u, 0u);",
+            "      if (gk < sk && !k_vec) {",
+            f"        const unsigned short* kp = &K[kv_base + gk * {d} + kd8];",
+            "        v4.x = static_cast<unsigned int>(kp[0]) | (static_cast<unsigned int>(kp[1]) << 16);",
+            "        v4.y = static_cast<unsigned int>(kp[2]) | (static_cast<unsigned int>(kp[3]) << 16);",
+            "        v4.z = static_cast<unsigned int>(kp[4]) | (static_cast<unsigned int>(kp[5]) << 16);",
+            "        v4.w = static_cast<unsigned int>(kp[6]) | (static_cast<unsigned int>(kp[7]) << 16);",
+            "      }",
+            f"      *reinterpret_cast<uint4*>(&sK_u32[kc * {d_u32_stride} + (kd8 >> 1)]) = v4;",
+            "    }",
+        ]
+        v_load_lines = [
+            f"    for (int idx8 = tid; idx8 < {(bc * d) // 8}; idx8 += {threads}) {{",
+            f"      const int vc = idx8 / {d // 8};",
+            f"      const int vd8 = (idx8 % {d // 8}) * 8;",
+            "      const int gv = k_start + vc;",
+            f"      uint4 v4 = (gv < sk && v_vec) ? *reinterpret_cast<const uint4*>(&V[kv_base + gv * {d} + vd8])",
+            "                                    : make_uint4(0u, 0u, 0u, 0u);",
+            "      if (gv < sk && !v_vec) {",
+            f"        const unsigned short* vp = &V[kv_base + gv * {d} + vd8];",
+            "        v4.x = static_cast<unsigned int>(vp[0]) | (static_cast<unsigned int>(vp[1]) << 16);",
+            "        v4.y = static_cast<unsigned int>(vp[2]) | (static_cast<unsigned int>(vp[3]) << 16);",
+            "        v4.z = static_cast<unsigned int>(vp[4]) | (static_cast<unsigned int>(vp[5]) << 16);",
+            "        v4.w = static_cast<unsigned int>(vp[6]) | (static_cast<unsigned int>(vp[7]) << 16);",
+            "      }",
+            f"      *reinterpret_cast<uint4*>(&sV_u32[vc * {d_u32_stride} + (vd8 >> 1)]) = v4;",
+            "    }",
+        ]
+        zero_val = "static_cast<unsigned short>(0u)"
+        store_o_lines = [
+            "    if (gq0 < sq) {",
+            "      const unsigned int packed0 = _attn_pack_f16x2(o_acc[nt][0] * inv0, o_acc[nt][1] * inv0);",
+            f"      O[q_base + gq0 * {d} + d0 + 0] = static_cast<unsigned short>(packed0 & 0xffffu);",
+            f"      O[q_base + gq0 * {d} + d0 + 1] = static_cast<unsigned short>(packed0 >> 16);",
+            "    }",
+            "    if (gq1 < sq) {",
+            "      const unsigned int packed1 = _attn_pack_f16x2(o_acc[nt][2] * inv1, o_acc[nt][3] * inv1);",
+            f"      O[q_base + gq1 * {d} + d0 + 0] = static_cast<unsigned short>(packed1 & 0xffffu);",
+            f"      O[q_base + gq1 * {d} + d0 + 1] = static_cast<unsigned short>(packed1 >> 16);",
+            "    }",
+        ]
+    else:
+        q_load_lines = [
+            f"  for (int idx4 = tid; idx4 < {(br * d) // 4}; idx4 += {threads}) {{",
+            f"    const int qr = idx4 / {d // 4};",
+            f"    const int qd4 = (idx4 % {d // 4}) * 4;",
+            "    const int gq = q_start + qr;",
+            "    float4 qv;",
+            "    if (gq < sq) {",
+            f"      const float* qp = &Q[q_base + gq * {d} + qd4];",
+            "      qv = q_vec ? *reinterpret_cast<const float4*>(qp) : make_float4(qp[0], qp[1], qp[2], qp[3]);",
+            "    } else {",
+            "      qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+            "    }",
+            f"    *reinterpret_cast<uint2*>(&sQ_u32[qr * {d_u32_stride} + (qd4 >> 1)]) =",
+            "        make_uint2(_attn_pack_f16x2(qv.x, qv.y), _attn_pack_f16x2(qv.z, qv.w));",
+            "  }",
+        ]
+        k_load_lines = [
+            f"    for (int idx4 = tid; idx4 < {(bc * d) // 4}; idx4 += {threads}) {{",
+            f"      const int kc = idx4 / {d // 4};",
+            f"      const int kd4 = (idx4 % {d // 4}) * 4;",
+            "      const int gk = k_start + kc;",
+            "      float4 kv;",
+            "      if (gk < sk) {",
+            f"        const float* kp = &K[kv_base + gk * {d} + kd4];",
+            "        kv = k_vec ? *reinterpret_cast<const float4*>(kp) : make_float4(kp[0], kp[1], kp[2], kp[3]);",
+            "      } else {",
+            "        kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+            "      }",
+            f"      *reinterpret_cast<uint2*>(&sK_u32[kc * {d_u32_stride} + (kd4 >> 1)]) =",
+            "          make_uint2(_attn_pack_f16x2(kv.x, kv.y), _attn_pack_f16x2(kv.z, kv.w));",
+            "    }",
+        ]
+        v_load_lines = [
+            f"    for (int idx4 = tid; idx4 < {(bc * d) // 4}; idx4 += {threads}) {{",
+            f"      const int vc = idx4 / {d // 4};",
+            f"      const int vd4 = (idx4 % {d // 4}) * 4;",
+            "      const int gv = k_start + vc;",
+            "      float4 vv;",
+            "      if (gv < sk) {",
+            f"        const float* vp = &V[kv_base + gv * {d} + vd4];",
+            "        vv = v_vec ? *reinterpret_cast<const float4*>(vp) : make_float4(vp[0], vp[1], vp[2], vp[3]);",
+            "      } else {",
+            "        vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+            "      }",
+            f"      *reinterpret_cast<uint2*>(&sV_u32[vc * {d_u32_stride} + (vd4 >> 1)]) =",
+            "          make_uint2(_attn_pack_f16x2(vv.x, vv.y), _attn_pack_f16x2(vv.z, vv.w));",
+            "    }",
+        ]
+        zero_val = "0.0f"
+        store_o_lines = [
+            "    if (gq0 < sq) {",
+            f"      O[q_base + gq0 * {d} + d0 + 0] = o_acc[nt][0] * inv0;",
+            f"      O[q_base + gq0 * {d} + d0 + 1] = o_acc[nt][1] * inv0;",
+            "    }",
+            "    if (gq1 < sq) {",
+            f"      O[q_base + gq1 * {d} + d0 + 0] = o_acc[nt][2] * inv1;",
+            f"      O[q_base + gq1 * {d} + d0 + 1] = o_acc[nt][3] * inv1;",
+            "    }",
+        ]
+
+    causal_limit_lines = (
+        [
+            f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
+            "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+            f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
+        ]
+        if causal
+        else [f"  const int num_k_tiles = (sk + {bc - 1}) / {bc};"]
+    )
+    lines = [
+        f'extern "C" __global__ void {kernel_name}(',
+        f"    {in_ptr} Q, {in_ptr} K, {in_ptr} V, {out_ptr} O,",
+        "    int bh, int sq, int sk, int scale_bits) {",
+        f"  __align__(16) __shared__ unsigned int smem[{total_u32}];",
+        "  unsigned int* sQ_u32 = smem;",
+        f"  unsigned int* sK_u32 = smem + {sk_off_u32};",
+        f"  unsigned int* sV_u32 = smem + {sv_off_u32};",
+        "  unsigned short* sV_u16 = reinterpret_cast<unsigned short*>(sV_u32);",
+        "  const int bh_idx = blockIdx.y;",
+        f"  const int q_start = blockIdx.x * {br};",
+        "  const int tid = threadIdx.x;",
+        "  if (bh_idx >= bh) return;",
+        "  const float scale = __int_as_float(scale_bits);",
+        f"  const int q_base = bh_idx * sq * {d};",
+        "  if (sk <= 0) {",
+        f"    for (int idx = tid; idx < {br * d}; idx += {threads}) {{",
+        f"      const int qr = idx / {d};",
+        f"      const int qd = idx % {d};",
+        "      const int gq = q_start + qr;",
+        "      if (gq < sq) {",
+        f"        O[q_base + gq * {d} + qd] = {zero_val};",
+        "      }",
+        "    }",
+        "    return;",
+        "  }",
+        f"  const int kv_base = bh_idx * sk * {d};",
+        "  const bool q_vec = (reinterpret_cast<unsigned long long>(Q + q_base) & 15ULL) == 0ULL;",
+        "  const bool k_vec = (reinterpret_cast<unsigned long long>(K + kv_base) & 15ULL) == 0ULL;",
+        "  const bool v_vec = (reinterpret_cast<unsigned long long>(V + kv_base) & 15ULL) == 0ULL;",
+        *q_load_lines,
+        "  __syncthreads();",
+        "  const int warp_id = tid >> 5;",
+        "  const int lane = tid & 31;",
+        "  const int g = lane >> 2;",
+        "  const int t = lane & 3;",
+        "  const int q_warp_base = warp_id * 16;",
+        "  const int gq0 = q_start + q_warp_base + g;",
+        "  const int gq1 = gq0 + 8;",
+        "  float m0 = __int_as_float(0xff800000);",
+        "  float m1 = __int_as_float(0xff800000);",
+        "  float l0 = 0.0f;",
+        "  float l1 = 0.0f;",
+        f"  float o_acc[{n_v8_tiles}][4];",
+        "  #pragma unroll",
+        f"  for (int nt = 0; nt < {n_v8_tiles}; ++nt) {{",
+        "    o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;",
+        "  }",
+        *causal_limit_lines,
+        "  for (int kt = 0; kt < num_k_tiles; ++kt) {",
+        f"    const int k_start = kt * {bc};",
+        f"    const int tile_k = ((sk - k_start) < {bc}) ? (sk - k_start) : {bc};",
+        *k_load_lines,
+        *(v_load_lines if separate_kv else []),
+        "    __syncthreads();",
+        f"    float s0[{n_s8_tiles * 2}];",
+        f"    float s1[{n_s8_tiles * 2}];",
+        "    #pragma unroll",
+        f"    for (int j = 0; j < {n_s8_tiles * 2}; ++j) {{ s0[j] = 0.0f; s1[j] = 0.0f; }}",
+        "    #pragma unroll 4",
+        f"    for (int kk = 0; kk < {d}; kk += 16) {{",
+        "      const int ku = kk >> 1;",
+        f"      const unsigned int a0 = sQ_u32[(q_warp_base + g) * {d_u32_stride} + ku + t];",
+        f"      const unsigned int a1 = sQ_u32[(q_warp_base + g + 8) * {d_u32_stride} + ku + t];",
+        f"      const unsigned int a2 = sQ_u32[(q_warp_base + g) * {d_u32_stride} + ku + t + 4];",
+        f"      const unsigned int a3 = sQ_u32[(q_warp_base + g + 8) * {d_u32_stride} + ku + t + 4];",
+        "      #pragma unroll",
+        f"      for (int nt = 0; nt < {n_s8_tiles}; ++nt) {{",
+        "        const int kn = nt * 8 + g;",
+        f"        const unsigned int b0 = sK_u32[kn * {d_u32_stride} + ku + t];",
+        f"        const unsigned int b1 = sK_u32[kn * {d_u32_stride} + ku + t + 4];",
+        "        asm volatile(",
+        '          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "',
+        '          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"',
+        '          : "+f"(s0[nt * 2 + 0]), "+f"(s0[nt * 2 + 1]), "+f"(s1[nt * 2 + 0]), "+f"(s1[nt * 2 + 1])',
+        '          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));',
+        "      }",
+        "    }",
+        "    float rmax0 = __int_as_float(0xff800000);",
+        "    float rmax1 = __int_as_float(0xff800000);",
+        "    bool any0 = false;",
+        "    bool any1 = false;",
+        "    #pragma unroll",
+        f"    for (int nt = 0; nt < {n_s8_tiles}; ++nt) {{",
+        "      const int c0_j = nt * 8 + t * 2 + 0;",
+        "      const int c1_j = nt * 8 + t * 2 + 1;",
+        "      const int gj0 = k_start + c0_j;",
+        "      const int gj1 = k_start + c1_j;",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        "      any0 = any0 || v0_0 || v0_1;",
+        "      any1 = any1 || v1_0 || v1_1;",
+        "      s0[nt * 2 + 0] = v0_0 ? (s0[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
+        "      s0[nt * 2 + 1] = v0_1 ? (s0[nt * 2 + 1] * scale) : __int_as_float(0xff800000);",
+        "      s1[nt * 2 + 0] = v1_0 ? (s1[nt * 2 + 0] * scale) : __int_as_float(0xff800000);",
+        "      s1[nt * 2 + 1] = v1_1 ? (s1[nt * 2 + 1] * scale) : __int_as_float(0xff800000);",
+        "      rmax0 = fmaxf(rmax0, fmaxf(s0[nt * 2 + 0], s0[nt * 2 + 1]));",
+        "      rmax1 = fmaxf(rmax1, fmaxf(s1[nt * 2 + 0], s1[nt * 2 + 1]));",
+        "    }",
+        "    const bool tile_valid0 = _attn_grp4_sum(any0 ? 1.0f : 0.0f) > 0.0f;",
+        "    const bool tile_valid1 = _attn_grp4_sum(any1 ? 1.0f : 0.0f) > 0.0f;",
+        "    const float rmax0_grp = _attn_grp4_max(rmax0);",
+        "    const float rmax1_grp = _attn_grp4_max(rmax1);",
+        "    const float m0_new = tile_valid0 ? fmaxf(m0, rmax0_grp) : m0;",
+        "    const float m1_new = tile_valid1 ? fmaxf(m1, rmax1_grp) : m1;",
+        "    float psum0 = 0.0f, psum1 = 0.0f;",
+        "    #pragma unroll",
+        f"    for (int nt = 0; nt < {n_s8_tiles}; ++nt) {{",
+        "      const int c0_j = nt * 8 + t * 2 + 0;",
+        "      const int c1_j = nt * 8 + t * 2 + 1;",
+        "      const int gj0 = k_start + c0_j;",
+        "      const int gj1 = k_start + c1_j;",
+        f"      const bool v0_0 = (gq0 < sq) && (c0_j < tile_k) && ({'gj0 <= gq0' if causal else 'true'});",
+        f"      const bool v0_1 = (gq0 < sq) && (c1_j < tile_k) && ({'gj1 <= gq0' if causal else 'true'});",
+        f"      const bool v1_0 = (gq1 < sq) && (c0_j < tile_k) && ({'gj0 <= gq1' if causal else 'true'});",
+        f"      const bool v1_1 = (gq1 < sq) && (c1_j < tile_k) && ({'gj1 <= gq1' if causal else 'true'});",
+        "      const float sv00 = s0[nt * 2 + 0];",
+        "      const float sv01 = s0[nt * 2 + 1];",
+        "      const float sv10 = s1[nt * 2 + 0];",
+        "      const float sv11 = s1[nt * 2 + 1];",
+        "      const float p00 = (tile_valid0 && v0_0 && isfinite(m0_new) && (isfinite(sv00) || sv00 > 0.0f)) ? expf(sv00 - m0_new) : ((tile_valid0 && v0_0 && sv00 == m0_new) ? 1.0f : 0.0f);",
+        "      const float p01 = (tile_valid0 && v0_1 && isfinite(m0_new) && (isfinite(sv01) || sv01 > 0.0f)) ? expf(sv01 - m0_new) : ((tile_valid0 && v0_1 && sv01 == m0_new) ? 1.0f : 0.0f);",
+        "      const float p10 = (tile_valid1 && v1_0 && isfinite(m1_new) && (isfinite(sv10) || sv10 > 0.0f)) ? expf(sv10 - m1_new) : ((tile_valid1 && v1_0 && sv10 == m1_new) ? 1.0f : 0.0f);",
+        "      const float p11 = (tile_valid1 && v1_1 && isfinite(m1_new) && (isfinite(sv11) || sv11 > 0.0f)) ? expf(sv11 - m1_new) : ((tile_valid1 && v1_1 && sv11 == m1_new) ? 1.0f : 0.0f);",
+        "      s0[nt * 2 + 0] = p00; s0[nt * 2 + 1] = p01;",
+        "      s1[nt * 2 + 0] = p10; s1[nt * 2 + 1] = p11;",
+        "      psum0 += p00 + p01;",
+        "      psum1 += p10 + p11;",
+        "    }",
+        "    psum0 = _attn_grp4_sum(psum0);",
+        "    psum1 = _attn_grp4_sum(psum1);",
+        *([] if separate_kv else ["    __syncthreads();", *v_load_lines, "    __syncthreads();"]),
+        "    if (tile_valid0) {",
+        "      const float alpha0 = (l0 > 0.0f && isfinite(m0)) ? expf(m0 - m0_new) : 0.0f;",
+        "      if (alpha0 != 1.0f) {",
+        "        #pragma unroll",
+        f"        for (int nt = 0; nt < {n_v8_tiles}; ++nt) {{ o_acc[nt][0] *= alpha0; o_acc[nt][1] *= alpha0; }}",
+        "      }",
+        "      l0 = l0 * alpha0 + psum0;",
+        "      m0 = m0_new;",
+        "    }",
+        "    if (tile_valid1) {",
+        "      const float alpha1 = (l1 > 0.0f && isfinite(m1)) ? expf(m1 - m1_new) : 0.0f;",
+        "      if (alpha1 != 1.0f) {",
+        "        #pragma unroll",
+        f"        for (int nt = 0; nt < {n_v8_tiles}; ++nt) {{ o_acc[nt][2] *= alpha1; o_acc[nt][3] *= alpha1; }}",
+        "      }",
+        "      l1 = l1 * alpha1 + psum1;",
+        "      m1 = m1_new;",
+        "    }",
+        "    #pragma unroll",
+        f"    for (int k_sl = 0; k_sl < {n_k16_tiles}; ++k_sl) {{",
+        "      const int idx0 = (2 * k_sl + 0) * 2;",
+        "      const int idx1 = (2 * k_sl + 1) * 2;",
+        "      const unsigned int pa0 = _attn_pack_f16x2(s0[idx0 + 0], s0[idx0 + 1]);",
+        "      const unsigned int pa1 = _attn_pack_f16x2(s1[idx0 + 0], s1[idx0 + 1]);",
+        "      const unsigned int pa2 = _attn_pack_f16x2(s0[idx1 + 0], s0[idx1 + 1]);",
+        "      const unsigned int pa3 = _attn_pack_f16x2(s1[idx1 + 0], s1[idx1 + 1]);",
+        "      const int vr0 = k_sl * 16 + t * 2;",
+        "      const int vr1 = k_sl * 16 + t * 2 + 8;",
+        "      #pragma unroll",
+        f"      for (int nt = 0; nt < {n_v8_tiles}; ++nt) {{",
+        "        const int vd = nt * 8 + g;",
+        f"        const unsigned int vb0 = static_cast<unsigned int>(sV_u16[(vr0 + 0) * {d_pad} + vd])",
+        f"                               | (static_cast<unsigned int>(sV_u16[(vr0 + 1) * {d_pad} + vd]) << 16);",
+        f"        const unsigned int vb1 = static_cast<unsigned int>(sV_u16[(vr1 + 0) * {d_pad} + vd])",
+        f"                               | (static_cast<unsigned int>(sV_u16[(vr1 + 1) * {d_pad} + vd]) << 16);",
+        "        asm volatile(",
+        '          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "',
+        '          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"',
+        '          : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])',
+        '          : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1));',
+        "      }",
+        "    }",
+        "    __syncthreads();",
+        "  }",
+        "  const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;",
+        "  const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;",
+        "  #pragma unroll",
+        f"  for (int nt = 0; nt < {n_v8_tiles}; ++nt) {{",
+        "    const int d0 = nt * 8 + t * 2;",
+        *store_o_lines,
+        "  }",
+        "}",
+        "",
+    ]
+    return lines
+
+
+def _emit_attention_kernel(graph: Graph, node: Node) -> list[str]:
+    q_type = graph.node(node.inputs[0]).output_type
+    precision = attention_precision(graph, node)
+    _b, _h, _sq, d = q_type.shape
+    causal = bool(node.attrs.get("causal", False))
+    if precision == "tf32":
+        return _emit_attention_tf32_kernel(cuda_kernel_name(node.id), d, causal=causal)
+    if precision == "fp16":
+        return _emit_attention_fp16_kernel(
+            cuda_kernel_name(node.id),
+            d,
+            causal=causal,
+            fp16_io=(q_type.dtype is DType.FLOAT16),
+        )
+    br, bc, num_warps, use_swizzle = attention_kernel_config(d)
+    rows_per_warp = br // num_warps
+    d_per_lane = d // 32
+    threads = num_warps * 32
+    d_pad = d + 4
+    k_cols = bc if use_swizzle else bc + 4
+    separate_kv = (br * d_pad + d * k_cols + bc * d_pad) * 4 <= 49_152
+    kv_floats_max = max(d * k_cols, bc * d_pad)
+    q_f4_total = (br * d) // 4
+    kv_f4_total = (bc * d) // 4
+
+    lines = [
+        f'extern "C" __global__ void {cuda_kernel_name(node.id)}(',
+        "    const float* Q, const float* K, const float* V, float* O,",
+        "    int bh, int sq, int sk, int scale_bits) {",
+        "  const int bh_idx = blockIdx.y;",
+        f"  const int q_start = blockIdx.x * {br};",
+        "  const int tid = threadIdx.x;",
+        "  if (bh_idx >= bh) {",
+        "    return;",
+        "  }",
+        "  const float scale = __int_as_float(scale_bits);",
+        f"  const int q_base = bh_idx * sq * {d};",
+        "  if (sk <= 0) {",
+        "    const int warp_id = tid >> 5;",
+        "    const int lane = tid & 31;",
+        "    #pragma unroll",
+        f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
+        f"      const int gq = q_start + warp_id * {rows_per_warp} + r;",
+        "      if (gq < sq) {",
+        "        #pragma unroll",
+        f"        for (int c = 0; c < {d_per_lane}; ++c) {{",
+        f"          O[q_base + gq * {d} + lane + c * 32] = 0.0f;",
+        "        }",
+        "      }",
+        "    }",
+        "    return;",
+        "  }",
+    ]
+    if separate_kv:
+        lines.extend(
+            [
+                f"  __align__(16) __shared__ float sQ[{br}][{d_pad}];",
+                f"  __align__(16) __shared__ float sK_T[{d}][{k_cols}];",
+                f"  __align__(16) __shared__ float sV[{bc}][{d_pad}];",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"  __align__(16) __shared__ float sQ[{br}][{d_pad}];",
+                f"  __align__(16) __shared__ float sKV_raw[{kv_floats_max}];",
+                f"  float (*sK_T)[{k_cols}] = reinterpret_cast<float (*)[{k_cols}]>(sKV_raw);",
+                f"  float (*sV)[{d_pad}] = reinterpret_cast<float (*)[{d_pad}]>(sKV_raw);",
+            ]
+        )
+
+    lines.extend(
+        [
+            f"  const int kv_base = bh_idx * sk * {d};",
+            "  const bool q_vec = (reinterpret_cast<unsigned long long>(Q + q_base) & 15ULL) == 0ULL;",
+            "  const bool k_vec = (reinterpret_cast<unsigned long long>(K + kv_base) & 15ULL) == 0ULL;",
+            "  const bool v_vec = (reinterpret_cast<unsigned long long>(V + kv_base) & 15ULL) == 0ULL;",
+            f"  for (int idx4 = tid; idx4 < {q_f4_total}; idx4 += {threads}) {{",
+            f"    const int qr = idx4 / {d // 4};",
+            f"    const int qd4 = (idx4 % {d // 4}) * 4;",
+            "    const int gq = q_start + qr;",
+            "    float4 qv;",
+            "    if (gq < sq) {",
+            f"      const float* qp = &Q[q_base + gq * {d} + qd4];",
+            "      if (q_vec) {",
+            "        qv = *reinterpret_cast<const float4*>(qp);",
+            "      } else {",
+            "        qv = make_float4(qp[0], qp[1], qp[2], qp[3]);",
+            "      }",
+            "    } else {",
+            "      qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+            "    }",
+            "    *reinterpret_cast<float4*>(&sQ[qr][qd4]) = qv;",
+            "  }",
+            "  __syncthreads();",
+            "  const int warp_id = tid >> 5;",
+            "  const int lane = tid & 31;",
+            f"  float m_i[{rows_per_warp}];",
+            f"  float l_i[{rows_per_warp}];",
+            f"  float o_acc[{rows_per_warp}][{d_per_lane}];",
+            "  #pragma unroll",
+            f"  for (int r = 0; r < {rows_per_warp}; ++r) {{",
+            "    m_i[r] = __int_as_float(0xff800000);",
+            "    l_i[r] = 0.0f;",
+            "    #pragma unroll",
+            f"    for (int c = 0; c < {d_per_lane}; ++c) {{",
+            "      o_acc[r][c] = 0.0f;",
+            "    }",
+            "  }",
+        ]
+    )
+
+    if causal:
+        lines.extend(
+            [
+                f"  const int q_max_row = ((q_start + {br - 1}) < (sq - 1)) ? (q_start + {br - 1}) : (sq - 1);",
+                "  const int max_k_valid = (q_max_row >= 0) ? (((q_max_row + 1) < sk) ? (q_max_row + 1) : sk) : 0;",
+                f"  const int num_k_tiles = (max_k_valid + {bc - 1}) / {bc};",
+            ]
+        )
+    else:
+        lines.append(f"  const int num_k_tiles = (sk + {bc - 1}) / {bc};")
+
+    shift = 2 if d == 32 else (1 if d == 64 else 0)
+    k_store_col = f"(kc ^ (((kd4 >> 2) << {shift}) & {bc - 1}))" if use_swizzle else "kc"
+    k_read_col0 = f"(jc0 ^ (((kk >> 2) << {shift}) & {bc - 1}))" if use_swizzle else "jc0"
+    k_read_col1 = f"(jc1 ^ (((kk >> 2) << {shift}) & {bc - 1}))" if use_swizzle else "jc1"
+
+    v_load_lines = [
+        f"    for (int idx4 = tid; idx4 < {kv_f4_total}; idx4 += {threads}) {{",
+        f"      const int vc = idx4 / {d // 4};",
+        f"      const int vd4 = (idx4 % {d // 4}) * 4;",
+        "      const int gv = k_start + vc;",
+        "      float4 vv;",
+        "      if (gv < sk) {",
+        f"        const float* vp = &V[kv_base + gv * {d} + vd4];",
+        "        if (v_vec) {",
+        "          vv = *reinterpret_cast<const float4*>(vp);",
+        "        } else {",
+        "          vv = make_float4(vp[0], vp[1], vp[2], vp[3]);",
+        "        }",
+        "      } else {",
+        "        vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+        "      }",
+        "      *reinterpret_cast<float4*>(&sV[vc][vd4]) = vv;",
+        "    }",
+    ]
+
+    lines.extend(
+        [
+            "  for (int kt = 0; kt < num_k_tiles; ++kt) {",
+            f"    const int k_start = kt * {bc};",
+            f"    const int tile_k = ((sk - k_start) < {bc}) ? (sk - k_start) : {bc};",
+            f"    for (int idx4 = tid; idx4 < {kv_f4_total}; idx4 += {threads}) {{",
+            f"      const int kc = idx4 / {d // 4};",
+            f"      const int kd4 = (idx4 % {d // 4}) * 4;",
+            "      const int gk = k_start + kc;",
+            "      float4 kv;",
+            "      if (gk < sk) {",
+            f"        const float* kp = &K[kv_base + gk * {d} + kd4];",
+            "        if (k_vec) {",
+            "          kv = *reinterpret_cast<const float4*>(kp);",
+            "        } else {",
+            "          kv = make_float4(kp[0], kp[1], kp[2], kp[3]);",
+            "        }",
+            "      } else {",
+            "        kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);",
+            "      }",
+            f"      const int col_k = {k_store_col};",
+            "      sK_T[kd4 + 0][col_k] = kv.x;",
+            "      sK_T[kd4 + 1][col_k] = kv.y;",
+            "      sK_T[kd4 + 2][col_k] = kv.z;",
+            "      sK_T[kd4 + 3][col_k] = kv.w;",
+            "    }",
+        ]
+    )
+    if separate_kv:
+        lines.extend(v_load_lines)
+    lines.append("    __syncthreads();")
+
+    if bc == 32:
+        k_read_32 = f"(lane ^ (((kk >> 2) << {shift}) & 31))" if use_swizzle else "lane"
+        lines.extend(
+            [
+                f"    float s_acc[{rows_per_warp}];",
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{ s_acc[r] = 0.0f; }}",
+                "    if (lane < tile_k) {",
+                f"      const int qr_base = warp_id * {rows_per_warp};",
+                "      #pragma unroll 4",
+                f"      for (int kk = 0; kk < {d}; ++kk) {{",
+                f"        const float kv = sK_T[kk][{k_read_32}];",
+                "        #pragma unroll",
+                f"        for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "          s_acc[r] += sQ[qr_base + r][kk] * kv;",
+                "        }",
+                "      }",
+                "    }",
+                f"    float m_new_arr[{rows_per_warp}];",
+                f"    float my_p_arr[{rows_per_warp}];",
+                f"    float p_sum_arr[{rows_per_warp}];",
+                f"    bool has_valid_arr[{rows_per_warp}];",
+                "    const int gj = k_start + lane;",
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                f"      const int gq = q_start + warp_id * {rows_per_warp} + r;",
+                f"      const bool key_valid = (gq < sq) && (lane < tile_k) && ({'gj <= gq' if causal else 'true'});",
+                "      const float s_val = key_valid ? (s_acc[r] * scale) : __int_as_float(0xff800000);",
+                "      const float any_valid = _attn_warp_sum_all(key_valid ? 1.0f : 0.0f);",
+                "      has_valid_arr[r] = any_valid > 0.0f;",
+                "      if (gq < sq && any_valid > 0.0f) {",
+                "        const float block_max = _attn_warp_max_all(s_val);",
+                "        const float m_new = fmaxf(m_i[r], block_max);",
+                "        m_new_arr[r] = m_new;",
+                "        const float p = (key_valid && isfinite(m_new) && (isfinite(s_val) || s_val > 0.0f))",
+                "                            ? expf(s_val - m_new)",
+                "                            : ((key_valid && s_val == m_new) ? 1.0f : 0.0f);",
+                "        my_p_arr[r] = p;",
+                "        p_sum_arr[r] = _attn_warp_sum_all(p);",
+                "      } else {",
+                "        my_p_arr[r] = 0.0f;",
+                "      }",
+                "    }",
+            ]
+        )
+        if not separate_kv:
+            lines.append("    __syncthreads();")
+            lines.extend(v_load_lines)
+            lines.append("    __syncthreads();")
+        lines.extend(
+            [
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                f"      const int gq = q_start + warp_id * {rows_per_warp} + r;",
+                "      if (gq < sq && has_valid_arr[r]) {",
+                "        const float m_new = m_new_arr[r];",
+                "        const float alpha = (l_i[r] > 0.0f && isfinite(m_i[r])) ? expf(m_i[r] - m_new) : 0.0f;",
+                "        if (alpha != 1.0f) {",
+                "          #pragma unroll",
+                f"          for (int c = 0; c < {d_per_lane}; ++c) {{ o_acc[r][c] *= alpha; }}",
+                "        }",
+                "        l_i[r] = l_i[r] * alpha + p_sum_arr[r];",
+                "        m_i[r] = m_new;",
+                "      }",
+                "    }",
+                "    for (int jc = 0; jc < tile_k; ++jc) {",
+                f"      float v_reg[{d_per_lane}];",
+                "      #pragma unroll",
+                f"      for (int c = 0; c < {d_per_lane}; ++c) {{ v_reg[c] = sV[jc][lane + c * 32]; }}",
+                "      #pragma unroll",
+                f"      for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "        const float pj = __shfl_sync(0xffffffffu, my_p_arr[r], jc);",
+                "        if (has_valid_arr[r]) {",
+                "          #pragma unroll",
+                f"          for (int c = 0; c < {d_per_lane}; ++c) {{ o_acc[r][c] += pj * v_reg[c]; }}",
+                "        }",
+                "      }",
+                "    }",
+            ]
+        )
+    else:  # bc == 64
+        lines.extend(
+            [
+                f"    float s0_acc[{rows_per_warp}];",
+                f"    float s1_acc[{rows_per_warp}];",
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{ s0_acc[r] = 0.0f; s1_acc[r] = 0.0f; }}",
+                "    const int jc0 = lane;",
+                "    const int jc1 = lane + 32;",
+                f"    const int qr_base = warp_id * {rows_per_warp};",
+                "    #pragma unroll 4",
+                f"    for (int kk = 0; kk < {d}; ++kk) {{",
+                f"      const float k0 = (jc0 < tile_k) ? sK_T[kk][{k_read_col0}] : 0.0f;",
+                f"      const float k1 = (jc1 < tile_k) ? sK_T[kk][{k_read_col1}] : 0.0f;",
+                "      #pragma unroll",
+                f"      for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "        const float qv = sQ[qr_base + r][kk];",
+                "        s0_acc[r] += qv * k0;",
+                "        s1_acc[r] += qv * k1;",
+                "      }",
+                "    }",
+                f"    float m_new_arr[{rows_per_warp}];",
+                f"    float my_p0_arr[{rows_per_warp}];",
+                f"    float my_p1_arr[{rows_per_warp}];",
+                f"    float p_sum_arr[{rows_per_warp}];",
+                f"    bool has_valid_arr[{rows_per_warp}];",
+                "    const int gj0 = k_start + jc0;",
+                "    const int gj1 = k_start + jc1;",
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "      const int gq = q_start + qr_base + r;",
+                f"      const bool v0 = (gq < sq) && (jc0 < tile_k) && ({'gj0 <= gq' if causal else 'true'});",
+                f"      const bool v1 = (gq < sq) && (jc1 < tile_k) && ({'gj1 <= gq' if causal else 'true'});",
+                "      const float sv0 = v0 ? (s0_acc[r] * scale) : __int_as_float(0xff800000);",
+                "      const float sv1 = v1 ? (s1_acc[r] * scale) : __int_as_float(0xff800000);",
+                "      const float any_valid = _attn_warp_sum_all((v0 ? 1.0f : 0.0f) + (v1 ? 1.0f : 0.0f));",
+                "      has_valid_arr[r] = any_valid > 0.0f;",
+                "      if (gq < sq && any_valid > 0.0f) {",
+                "        const float block_max = _attn_warp_max_all(fmaxf(sv0, sv1));",
+                "        const float m_new = fmaxf(m_i[r], block_max);",
+                "        m_new_arr[r] = m_new;",
+                "        const float p0 = (v0 && isfinite(m_new) && (isfinite(sv0) || sv0 > 0.0f))",
+                "                             ? expf(sv0 - m_new)",
+                "                             : ((v0 && sv0 == m_new) ? 1.0f : 0.0f);",
+                "        const float p1 = (v1 && isfinite(m_new) && (isfinite(sv1) || sv1 > 0.0f))",
+                "                             ? expf(sv1 - m_new)",
+                "                             : ((v1 && sv1 == m_new) ? 1.0f : 0.0f);",
+                "        my_p0_arr[r] = p0;",
+                "        my_p1_arr[r] = p1;",
+                "        p_sum_arr[r] = _attn_warp_sum_all(p0 + p1);",
+                "      } else {",
+                "        my_p0_arr[r] = 0.0f;",
+                "        my_p1_arr[r] = 0.0f;",
+                "      }",
+                "    }",
+            ]
+        )
+        if not separate_kv:
+            lines.append("    __syncthreads();")
+            lines.extend(v_load_lines)
+            lines.append("    __syncthreads();")
+        lines.extend(
+            [
+                "    #pragma unroll",
+                f"    for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "      const int gq = q_start + qr_base + r;",
+                "      if (gq < sq && has_valid_arr[r]) {",
+                "        const float m_new = m_new_arr[r];",
+                "        const float alpha = (l_i[r] > 0.0f && isfinite(m_i[r])) ? expf(m_i[r] - m_new) : 0.0f;",
+                "        if (alpha != 1.0f) {",
+                "          #pragma unroll",
+                f"          for (int c = 0; c < {d_per_lane}; ++c) {{ o_acc[r][c] *= alpha; }}",
+                "        }",
+                "        l_i[r] = l_i[r] * alpha + p_sum_arr[r];",
+                "        m_i[r] = m_new;",
+                "      }",
+                "    }",
+                "    const int part0 = (tile_k < 32) ? tile_k : 32;",
+                "    for (int jc = 0; jc < part0; ++jc) {",
+                f"      float v_reg[{d_per_lane}];",
+                "      #pragma unroll",
+                f"      for (int c = 0; c < {d_per_lane}; ++c) {{ v_reg[c] = sV[jc][lane + c * 32]; }}",
+                "      #pragma unroll",
+                f"      for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "        const float pj = __shfl_sync(0xffffffffu, my_p0_arr[r], jc);",
+                "        if (has_valid_arr[r]) {",
+                "          #pragma unroll",
+                f"          for (int c = 0; c < {d_per_lane}; ++c) {{ o_acc[r][c] += pj * v_reg[c]; }}",
+                "        }",
+                "      }",
+                "    }",
+                "    for (int jc = 32; jc < tile_k; ++jc) {",
+                f"      float v_reg[{d_per_lane}];",
+                "      #pragma unroll",
+                f"      for (int c = 0; c < {d_per_lane}; ++c) {{ v_reg[c] = sV[jc][lane + c * 32]; }}",
+                "      #pragma unroll",
+                f"      for (int r = 0; r < {rows_per_warp}; ++r) {{",
+                "        const float pj = __shfl_sync(0xffffffffu, my_p1_arr[r], jc - 32);",
+                "        if (has_valid_arr[r]) {",
+                "          #pragma unroll",
+                f"          for (int c = 0; c < {d_per_lane}; ++c) {{ o_acc[r][c] += pj * v_reg[c]; }}",
+                "        }",
+                "      }",
+                "    }",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    __syncthreads();",
+            "  }",
+            "  #pragma unroll",
+            f"  for (int r = 0; r < {rows_per_warp}; ++r) {{",
+            f"    const int gq = q_start + warp_id * {rows_per_warp} + r;",
+            "    if (gq < sq) {",
+            "      const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;",
+            "      #pragma unroll",
+            f"      for (int c = 0; c < {d_per_lane}; ++c) {{",
+            f"        O[q_base + gq * {d} + lane + c * 32] = o_acc[r][c] * inv_l;",
+            "      }",
+            "    }",
+            "  }",
+            "}",
+            "",
+        ]
+    )
+    return lines
+
+
+CUSTOM_KERNEL_OPS = frozenset({Op.FUSED, Op.SOFTMAX, Op.LAYERNORM, Op.SUM, Op.ATTENTION})
 GEMM_TILE_SIZE = 16
 GEMM_REG_BM = 64
 GEMM_REG_BN = 64
@@ -877,6 +2015,16 @@ def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
         return "\n".join(lines) + "\n"
     if any(node.op in {Op.SOFTMAX, Op.LAYERNORM, Op.SUM} for node in kernel_nodes):
         lines.extend(_emit_reduction_helpers())
+    if any(
+        node.op is Op.ATTENTION and attention_precision(graph, node) == "fp32"
+        for node in kernel_nodes
+    ):
+        lines.extend(_emit_attention_helpers())
+    if any(
+        node.op is Op.ATTENTION and attention_precision(graph, node) in {"tf32", "fp16"}
+        for node in kernel_nodes
+    ):
+        lines.extend(_emit_attention_tc_helpers())
     for node in kernel_nodes:
         if node.op is Op.FUSED:
             lines.extend(_emit_fused_kernel(graph, node))
@@ -886,6 +2034,8 @@ def generate_cuda_source(graph: Graph, *, matmul_mode: str = "cublas") -> str:
             lines.extend(_emit_layernorm_kernel(graph, node))
         elif node.op is Op.SUM:
             lines.extend(_emit_sum_kernel(graph, node))
+        elif node.op is Op.ATTENTION:
+            lines.extend(_emit_attention_kernel(graph, node))
         elif node.op is Op.MATMUL:
             resolved_mode = resolve_matmul_mode(graph, node, matmul_mode)
             if resolved_mode == "naive":

@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from .backends.cuda_codegen import (
+    attention_launch_params,
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
@@ -106,8 +107,20 @@ def _op_launch_spec(
             f"{out_buf_id} {len(scalars)} {len(in_ids)} "
             f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
         )
+    if node.op is Op.ATTENTION:
+        (grid_x, grid_y), (block_x, block_y), bh, sq, sk, scale_bits = attention_launch_params(
+            graph, node
+        )
+        scalars = [bh, sq, sk, scale_bits]
+        in_ids = list(node.inputs)
+        return (
+            f"OP {node.id} attention {kernel_name} {grid_x} {grid_y} {block_x} {block_y} "
+            f"{out_buf_id} {len(scalars)} {len(in_ids)} "
+            f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
+        )
     raise ValueError(
-        f"C++ runner currently supports FUSED, MATMUL, SOFTMAX, LAYERNORM, and SUM; got {node.op.value}"
+        "C++ runner currently supports FUSED, MATMUL, SOFTMAX, LAYERNORM, SUM, and ATTENTION; "
+        f"got {node.op.value}"
     )
 
 

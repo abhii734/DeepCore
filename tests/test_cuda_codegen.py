@@ -160,3 +160,62 @@ def test_select_matmul_mode_and_auto_codegen():
     assert "float acc[8][8]" in auto_src
     assert "make_float4" in auto_src
     assert matmul_launch_dims(g_lg, g_lg.node("c"), "auto") == ((8, 4), (8, 16))
+
+
+def test_codegen_emits_fused_attention_and_rejects_unsupported():
+    from deepcore.backends.cuda_codegen import attention_launch_params
+
+    for d, expected_thr, expected_gx in ((32, 128, 3), (64, 256, 2), (128, 256, 3)):
+        builder = GraphBuilder()
+        q = builder.input("q", (2, 3, 65, d))
+        k = builder.input("k", (2, 3, 71, d))
+        v = builder.input("v", (2, 3, 71, d))
+        g = builder.build(builder.attention(q, k, v, causal=True, name="attn"))
+        src = generate_cuda_source(g)
+        assert "__shfl_xor_sync" in src
+        assert "float4" in src
+        assert "deepcore_attn" in src
+        grid, block, bh, sq, sk, _scale_bits = attention_launch_params(g, g.node("attn"))
+        assert (grid, block, bh, sq, sk) == ((expected_gx, 6), (expected_thr, 1), 6, 65, 71)
+
+    b_bad = GraphBuilder()
+    with pytest.raises(ValueError, match="d in \\{32, 64, 128\\}"):
+        generate_cuda_source(
+            b_bad.build(
+                b_bad.attention(
+                    b_bad.input("q", (1, 1, 8, 48)),
+                    b_bad.input("k", (1, 1, 8, 48)),
+                    b_bad.input("v", (1, 1, 8, 48)),
+                )
+            )
+        )
+
+
+def test_codegen_emits_tensor_core_attention_modes():
+    from deepcore.backends.cuda_codegen import attention_launch_params
+
+    for d in (32, 64, 128):
+        for prec, ptx_inst in (
+            ("tf32", "m16n8k8.row.col.f32.tf32"),
+            ("fp16", "m16n8k16.row.col.f32.f16"),
+        ):
+            builder = GraphBuilder()
+            q = builder.input("q", (2, 3, 65, d))
+            k = builder.input("k", (2, 3, 71, d))
+            v = builder.input("v", (2, 3, 71, d))
+            g = builder.build(builder.attention(q, k, v, causal=True, precision=prec, name="attn"))
+            src = generate_cuda_source(g)
+            assert ptx_inst in src
+            assert "deepcore_attn" in src
+            grid, block, bh, sq, sk, _scale_bits = attention_launch_params(g, g.node("attn"))
+            assert (grid, block, bh, sq, sk) == ((2, 6), (128, 1), 6, 65, 71)
+
+    b16 = GraphBuilder()
+    q16 = b16.input("q", (1, 2, 131, 128), dtype=DType.FLOAT16)
+    k16 = b16.input("k", (1, 2, 97, 128), dtype=DType.FLOAT16)
+    v16 = b16.input("v", (1, 2, 97, 128), dtype=DType.FLOAT16)
+    g16 = b16.build(b16.attention(q16, k16, v16, name="attn"))
+    src16 = generate_cuda_source(g16)
+    assert "const unsigned short* Q" in src16
+    assert "unsigned short* O" in src16
+    assert "m16n8k16.row.col.f32.f16" in src16

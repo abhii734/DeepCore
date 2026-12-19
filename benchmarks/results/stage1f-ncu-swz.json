@@ -1,0 +1,206 @@
+{
+  "experiment": "NCU Verification of Exp 4B XOR-Swizzled sK_T (d=64 & d=128)",
+  "timestamp_utc": "2026-12-17T04:26:08Z",
+  "telemetry": {
+    "temp_c": 73,
+    "sm_mhz": 1837,
+    "mem_mhz": 7001,
+    "pstate": "P0",
+    "util_gpu_pct": 0,
+    "power_w": 14.33
+  },
+  "kernels": [
+    {
+      "id": "0",
+      "kernel_name": "deepcore_attn_swz_d64_br64_bc64_w8_full",
+      "block_size": "(256, 1, 1)",
+      "grid_size": "(16, 16, 1)",
+      "metrics": {
+        "gpu__time_duration.sum": {
+          "value": 2768960.0,
+          "unit": "ns"
+        },
+        "gpc__cycles_elapsed.avg": {
+          "value": 5083511.0,
+          "unit": "cycle"
+        },
+        "gpc__cycles_elapsed.avg.per_second": {
+          "value": 1835891814.98,
+          "unit": "hz"
+        },
+        "dram__bytes_read.sum": {
+          "value": 12702208.0,
+          "unit": "byte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 3780992.0,
+          "unit": "byte"
+        },
+        "l1tex__data_pipe_lsu_wavefronts_mem_shared.sum": {
+          "value": 38974301.0,
+          "unit": ""
+        },
+        "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum": {
+          "value": 280918.0,
+          "unit": ""
+        },
+        "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active": {
+          "value": 30.02,
+          "unit": "%"
+        },
+        "launch__registers_per_thread": {
+          "value": 128.0,
+          "unit": "register/thread"
+        },
+        "launch__registers_per_thread_allocated": {
+          "value": 128.0,
+          "unit": "register/thread"
+        },
+        "launch__shared_mem_per_block": {
+          "value": 35840.0,
+          "unit": "byte/block"
+        },
+        "launch__shared_mem_per_block_static": {
+          "value": 34816.0,
+          "unit": "byte/block"
+        },
+        "sm__maximum_warps_per_active_cycle_pct": {
+          "value": 33.33,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 32.54,
+          "unit": "%"
+        },
+        "smsp__warps_eligible.avg.per_cycle_active": {
+          "value": 1.23,
+          "unit": "warp"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 53.74,
+          "unit": "%"
+        },
+        "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio": {
+          "value": 0.23,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio": {
+          "value": 1.16,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio": {
+          "value": 0.22,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio": {
+          "value": 1.9,
+          "unit": "inst"
+        },
+        "smsp__sass_inst_executed_op_local_ld.sum": {
+          "value": 0.0,
+          "unit": "inst"
+        },
+        "smsp__sass_inst_executed_op_local_st.sum": {
+          "value": 0.0,
+          "unit": "inst"
+        }
+      }
+    },
+    {
+      "id": "1",
+      "kernel_name": "deepcore_attn_swz_d128_br32_bc32_w8_full",
+      "block_size": "(256, 1, 1)",
+      "grid_size": "(32, 16, 1)",
+      "metrics": {
+        "gpu__time_duration.sum": {
+          "value": 6245568.0,
+          "unit": "ns"
+        },
+        "gpc__cycles_elapsed.avg": {
+          "value": 11479282.0,
+          "unit": "cycle"
+        },
+        "gpc__cycles_elapsed.avg.per_second": {
+          "value": 1837988474.39,
+          "unit": "hz"
+        },
+        "dram__bytes_read.sum": {
+          "value": 25191040.0,
+          "unit": "byte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 8346112.0,
+          "unit": "byte"
+        },
+        "l1tex__data_pipe_lsu_wavefronts_mem_shared.sum": {
+          "value": 96498152.0,
+          "unit": ""
+        },
+        "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum": {
+          "value": 417768.0,
+          "unit": ""
+        },
+        "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active": {
+          "value": 25.33,
+          "unit": "%"
+        },
+        "launch__registers_per_thread": {
+          "value": 80.0,
+          "unit": "register/thread"
+        },
+        "launch__registers_per_thread_allocated": {
+          "value": 80.0,
+          "unit": "register/thread"
+        },
+        "launch__shared_mem_per_block": {
+          "value": 34816.0,
+          "unit": "byte/block"
+        },
+        "launch__shared_mem_per_block_static": {
+          "value": 33792.0,
+          "unit": "byte/block"
+        },
+        "sm__maximum_warps_per_active_cycle_pct": {
+          "value": 33.33,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 33.32,
+          "unit": "%"
+        },
+        "smsp__warps_eligible.avg.per_cycle_active": {
+          "value": 0.75,
+          "unit": "warp"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 46.82,
+          "unit": "%"
+        },
+        "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio": {
+          "value": 0.78,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio": {
+          "value": 2.99,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio": {
+          "value": 0.28,
+          "unit": "inst"
+        },
+        "smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio": {
+          "value": 1.15,
+          "unit": "inst"
+        },
+        "smsp__sass_inst_executed_op_local_ld.sum": {
+          "value": 0.0,
+          "unit": "inst"
+        },
+        "smsp__sass_inst_executed_op_local_st.sum": {
+          "value": 0.0,
+          "unit": "inst"
+        }
+      }
+    }
+  ]
+}
