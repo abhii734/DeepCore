@@ -27,6 +27,7 @@ from .backends.cuda_codegen import (
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
+    splitk_fallback_kernel_name,
     splitk_kernel_names,
 )
 from .evaluate import constant_array, normalize_numpy_inputs
@@ -155,8 +156,11 @@ def _op_launch_spec(
                 f"{ws_id} {off_po} {off_pm} {off_pl} {cfg.static_smem_bytes} "
                 f"{cfg.min_compute_capability} {cfg.target_arch} {m_name} {m_gx} {m_bx}\n"
             )
+            fb_name = splitk_fallback_kernel_name(node.id, splitk_plan)
+            fb_line = f"SPLITK_FALLBACK {node.id} {fb_name}\n" if fb_name is not None else ""
             return (
                 meta_line
+                + fb_line
                 + f"OP {node.id} attention_splitk {part_name} {grid_x} {grid_y} {block_x} {block_y} "
                 f"{out_buf_id} {len(scalars)} {len(in_ids)} "
                 f"{' '.join(str(s) for s in scalars)} {' '.join(in_ids)}"
@@ -194,12 +198,17 @@ def export_execution_plan(
     matmul_mode: str = "tiled",
     device_profile: DeviceProfile | None = None,
     enable_experimental_decode_splitk: bool = False,
+    enable_experimental_fp16_d32_vec: bool = False,
     decode_splitk_splits: int | None = None,
 ) -> Path:
     """Write CUDA source, planned buffers, constants, inputs, and a .dplan manifest."""
 
     if matmul_mode not in {"naive", "tiled", "tiled_reg", "auto"}:
         raise ValueError("C++ runner requires matmul_mode 'naive', 'tiled', 'tiled_reg', or 'auto'")
+    if enable_experimental_fp16_d32_vec and not enable_experimental_decode_splitk:
+        raise ValueError(
+            "enable_experimental_fp16_d32_vec=True requires enable_experimental_decode_splitk=True"
+        )
     dest = Path(destination)
     dest.mkdir(parents=True, exist_ok=True)
     normalized = normalize_numpy_inputs(graph, inputs)
@@ -217,6 +226,7 @@ def export_execution_plan(
                 device_profile=device_profile,
                 forced_splits=decode_splitk_splits,
                 experimental_bh1_long_context=enable_experimental_decode_splitk,
+                experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
                 birth=index,
                 death=index,
             )
@@ -415,6 +425,7 @@ def run_cpp_plan(
     build_dir: str | os.PathLike[str] = _DEFAULT_BUILD_DIR,
     device_profile: DeviceProfile | None = None,
     enable_experimental_decode_splitk: bool = False,
+    enable_experimental_fp16_d32_vec: bool = False,
     decode_splitk_splits: int | None = None,
 ) -> CppRunResult:
     """Compile and execute a DeepCore graph via the standalone C++20 CUDA/NVRTC runner."""
@@ -426,6 +437,7 @@ def run_cpp_plan(
         matmul_mode=matmul_mode,
         device_profile=device_profile,
         enable_experimental_decode_splitk=enable_experimental_decode_splitk,
+        enable_experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
         decode_splitk_splits=decode_splitk_splits,
     )
     binary = build_cpp_runner(build_dir=build_dir)

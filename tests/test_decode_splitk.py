@@ -1840,3 +1840,567 @@ def test_stage1i5a_bh1_runtime_correctness_reuse_and_cpp_parity_gpu(tmp_path):
             assert proc.returncode != 0, f"Expected failure for {cname}"
             combined = proc.stdout + "\n" + proc.stderr
             assert expect_msg in combined, f"[{cname}] expected {expect_msg!r} in:\n{combined}"
+
+
+def test_stage1i5b_fp16_d32_vec_registry_and_isolation_cpu():
+    import tempfile
+    from dataclasses import replace
+    from pathlib import Path
+
+    from deepcore.backends.attention_registry import (
+        DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY,
+        DECODE_SPLITK_FP16_D32_VEC_CONFIG,
+        DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID,
+        DECODE_SPLITK_VEC_EXPERIMENTAL_REGISTRY,
+        PROMOTION_CANDIDATE_DECODE_RULES,
+        VALIDATED_RTX2050_DECODE_DEVICE_NAME,
+        select_decode_splitk_plan_for_node,
+        select_experimental_fp16_d32_vec_plan,
+    )
+    from deepcore.backends.cuda_codegen import (
+        generate_cuda_source,
+        splitk_fallback_kernel_name,
+        splitk_kernel_names,
+    )
+    from deepcore.cpp_runner import export_execution_plan
+
+    cfg = DECODE_SPLITK_FP16_D32_VEC_CONFIG
+    assert (cfg,) == DECODE_SPLITK_VEC_EXPERIMENTAL_REGISTRY
+    assert cfg.config_id == DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID
+    assert cfg.precision == "fp16" and cfg.io_dtype == "float16"
+    assert cfg.accum_dtype == "float32" and cfg.workspace_dtype == "float32"
+    assert cfg.head_dim == 32 and cfg.num_warps == 4
+    assert cfg.static_smem_bytes == 2_176 and cfg.regs_per_thread == 48
+    assert cfg.supported_splits == (1, 2, 4, 8, 16)
+    assert cfg.production_enabled is False and cfg.holdout_validated is False
+
+    existing_ids = (
+        {c.config_id for c in ATTENTION_CONFIG_REGISTRY}
+        | {c.config_id for c in DECODE_SPLITK_CONFIG_REGISTRY}
+        | {c.config_id for c in DECODE_SPLITK_BH1_EXPERIMENTAL_REGISTRY}
+        | set(PROMOTION_CANDIDATE_DECODE_RULES)
+    )
+    assert cfg.config_id not in existing_ids
+
+    rtx2050 = replace(DEFAULT_RTX2050_PROFILE, device_name=VALIDATED_RTX2050_DECODE_DEVICE_NAME)
+
+    # bh=2+ selects vec config; bh=0 yields zero-workspace s=1; bh=1 rejected by direct helper.
+    p = select_experimental_fp16_d32_vec_plan(8, 1097, device_profile=rtx2050)
+    assert p.config.config_id == DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID
+    assert p.arch_performance_validated is False
+    assert p.num_splits == 16
+    assert splitk_kernel_names("attn", p)[0].endswith("vec_h4_4k_sw8_w4_w4_full")
+    assert splitk_fallback_kernel_name("attn", p) == "deepcore_attn_splitk_fp16_d32_w4_full"
+
+    p_b0 = select_experimental_fp16_d32_vec_plan(0, 1097, device_profile=rtx2050)
+    assert p_b0.num_splits == 1 and p_b0.workspace.aligned_bytes == 0
+    p_tiny = select_experimental_fp16_d32_vec_plan(8, 20, device_profile=rtx2050)
+    assert p_tiny.num_splits == 1 and p_tiny.workspace.aligned_bytes == 0
+    p_c0 = select_experimental_fp16_d32_vec_plan(
+        8, 1097, causal=True, causal_offset=0, device_profile=rtx2050
+    )
+    assert p_c0.valid_k == 1 and p_c0.num_splits == 1
+    assert (
+        splitk_fallback_kernel_name("attn", p_c0) == "deepcore_attn_splitk_fp16_d32_w4_causal_off"
+    )
+
+    with pytest.raises(ValueError, match="Candidate A"):
+        select_experimental_fp16_d32_vec_plan(1, 1097, device_profile=rtx2050)
+    with pytest.raises(ValueError, match="forced_splits=32"):
+        select_experimental_fp16_d32_vec_plan(8, 1097, forced_splits=32, device_profile=rtx2050)
+
+    # Works alongside Candidate A without changing Candidate A's bh=1 selection or d=64/128.
+    for label, bh, d, dt, expect_cfg, expect_splits in [
+        ("vec_d32_bh8", 8, 32, DType.FLOAT16, DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID, 16),
+        ("bh1_d32_cand_a", 1, 32, DType.FLOAT16, "decode_splitk_fp16_in16_d32_w4_bh1_s64_exp", 64),
+        ("d64_unchanged", 8, 64, DType.FLOAT16, "decode_splitk_fp16_in16_d64_w4_exp", 16),
+        ("d128_unchanged", 8, 128, DType.FLOAT16, "decode_splitk_fp16_in16_d128_w4_exp", 16),
+        ("fp32_d32_unchanged", 8, 32, DType.FLOAT32, "decode_splitk_fp32_d32_w4_exp", 16),
+    ]:
+        gb = GraphBuilder()
+        g = gb.build(
+            gb.attention(
+                gb.input("q", (1, bh, 1, d), dtype=dt),
+                gb.input("k", (1, bh, 4321, d), dtype=dt),
+                gb.input("v", (1, bh, 4321, d), dtype=dt),
+                name="attn",
+            )
+        )
+        pl = select_decode_splitk_plan_for_node(
+            g,
+            g.node("attn"),
+            device_profile=rtx2050,
+            experimental_bh1_long_context=True,
+            experimental_fp16_d32_vec=True,
+        )
+        assert pl.config.config_id == expect_cfg, label
+        assert pl.num_splits == expect_splits, label
+        if label != "vec_d32_bh8":
+            assert splitk_fallback_kernel_name("attn", pl) is None
+
+    # Default codegen & export never emit vec_h4_4k_sw8_w4 or SPLITK_FALLBACK.
+    gb_d = GraphBuilder()
+    g_d = gb_d.build(
+        gb_d.attention(
+            gb_d.input("q", (2, 4, 1, 32), dtype=DType.FLOAT16),
+            gb_d.input("k", (2, 4, 887, 32), dtype=DType.FLOAT16),
+            gb_d.input("v", (2, 4, 887, 32), dtype=DType.FLOAT16),
+            name="attn",
+        )
+    )
+    assert "vec_h4_4k_sw8_w4" not in generate_cuda_source(g_d, device_profile=rtx2050)
+    with tempfile.TemporaryDirectory() as td:
+        in_z = {
+            "q": np.zeros((2, 4, 1, 32), dtype=np.float16),
+            "k": np.zeros((2, 4, 887, 32), dtype=np.float16),
+            "v": np.zeros((2, 4, 887, 32), dtype=np.float16),
+        }
+        p_def = export_execution_plan(g_d, in_z, Path(td) / "def", device_profile=rtx2050)
+        t_def = p_def.read_text(encoding="utf-8")
+        assert "SPLITK_FALLBACK" not in t_def and "vec_h4_4k_sw8_w4" not in t_def
+        with pytest.raises(ValueError, match="enable_experimental_decode_splitk=True"):
+            export_execution_plan(
+                g_d,
+                in_z,
+                Path(td) / "bad",
+                device_profile=rtx2050,
+                enable_experimental_fp16_d32_vec=True,
+            )
+
+
+@pytest.mark.cuda
+def test_stage1i5b_fp16_d32_vec_correctness_alignment_and_cpp_parity_gpu(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("No CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        pytest.skip(f"CUDA runtime unavailable: {error}")
+
+    import struct
+    import subprocess
+
+    from deepcore.backends.attention_registry import DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID
+    from deepcore.backends.cuda import CudaBackend
+    from deepcore.backends.cuda_codegen import (
+        emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source,
+    )
+    from deepcore.cpp_runner import (
+        build_cpp_runner,
+        export_execution_plan,
+        find_cxx_compiler,
+        find_nvrtc_library,
+        run_cpp_plan,
+    )
+
+    has_cpp = find_cxx_compiler() is not None and find_nvrtc_library() is not None
+    rng = np.random.default_rng(20261520)
+
+    # Guard on CudaBackend requires enable_experimental_decode_splitk=True.
+    gb0 = GraphBuilder()
+    g0 = gb0.build(
+        gb0.attention(
+            gb0.input("q", (2, 4, 1, 32), dtype=DType.FLOAT16),
+            gb0.input("k", (2, 4, 257, 32), dtype=DType.FLOAT16),
+            gb0.input("v", (2, 4, 257, 32), dtype=DType.FLOAT16),
+            name="attn",
+        )
+    )
+    with pytest.raises(ValueError, match="enable_experimental_decode_splitk=True"):
+        CudaBackend(g0, enable_experimental_fp16_d32_vec=True)
+
+    # 1. Direct kernel test covering splits 1, 2, 4, 8, 16, 32, 64, NVRTC attrs,
+    #    odd/prime/partial vector groups, and defense-in-depth misaligned pointer guards.
+    sb = struct.unpack("<i", struct.pack("<f", 1.0 / math.sqrt(32)))[0]
+    src_direct, vp_name, sp_name, m_name = (
+        emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source()
+    )
+    mod_direct = cp.RawModule(code=src_direct, options=("--std=c++11",))
+    fn_vp = mod_direct.get_function(vp_name)
+    fn_sp = mod_direct.get_function(sp_name)
+    fn_m = mod_direct.get_function(m_name)
+    assert int(fn_vp.attributes["local_size_bytes"]) == 0
+    assert int(fn_sp.attributes["local_size_bytes"]) == 0
+    assert int(fn_m.attributes["local_size_bytes"]) == 0
+    assert int(fn_vp.attributes["shared_size_bytes"]) == 2_176
+
+    for sk in (0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 63, 257):
+        qh = rng.normal(0.0, 0.5, (2, 3, 1, 32)).astype(np.float16)
+        kh = rng.normal(0.0, 0.5, (2, 3, sk, 32)).astype(np.float16)
+        vh = rng.normal(0.0, 0.5, (2, 3, sk, 32)).astype(np.float16)
+        ref = _ref_decode_fp64(qh.astype(np.float32), kh.astype(np.float32), vh.astype(np.float32))
+        bh = 6
+        od = cp.empty((2, 3, 1, 32), dtype=cp.float16)
+        for q_off, k_off, v_off in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 3), (4, 4, 4)]:
+            qr = cp.empty(qh.size + q_off, dtype=cp.float16)
+            kr = cp.empty(kh.size + k_off, dtype=cp.float16)
+            vr = cp.empty(vh.size + v_off, dtype=cp.float16)
+            qd = qr[q_off:].reshape(qh.shape)
+            kd = kr[k_off:].reshape(kh.shape)
+            vd = vr[v_off:].reshape(vh.shape)
+            if sk > 0:
+                kd[...] = cp.asarray(kh)
+                vd[...] = cp.asarray(vh)
+            qd[...] = cp.asarray(qh)
+            splits_to_test = (1, 2, 4, 8, 16, 32, 64) if sk in (17, 257) else (1, 8, 16)
+            for sp in splits_to_test:
+                po = cp.empty((bh, sp, 32), dtype=cp.float32)
+                pm = cp.empty((bh, sp), dtype=cp.float32)
+                pl = cp.empty((bh, sp), dtype=cp.float32)
+                fn_vp(
+                    (sp, bh),
+                    (128,),
+                    (
+                        qd,
+                        kd,
+                        vd,
+                        od,
+                        po,
+                        pm,
+                        pl,
+                        np.int32(bh),
+                        np.int32(sk),
+                        np.int32(sb),
+                        np.int32(sp),
+                    ),
+                )
+                if sp > 1:
+                    fn_m((bh,), (32,), (po, pm, pl, od, np.int32(bh), np.int32(sp)))
+                np.testing.assert_allclose(
+                    cp.asnumpy(od).astype(np.float32),
+                    ref.astype(np.float32),
+                    rtol=3e-3,
+                    atol=3e-3,
+                    err_msg=f"Direct mismatch sk={sk} sp={sp} off=({q_off},{k_off},{v_off})",
+                )
+
+    # 2. Integrated Python CudaBackend + C++20 parity across shapes, splits, causal, and stress.
+    runtime_cases = [
+        ("aligned_887_s8", 2, 5, 887, False, None, 8, "norm"),
+        ("aligned_1097_cv_s16", 1, 9, 1097, True, 1096, 16, "norm"),
+        ("s1_direct_257", 2, 3, 257, False, None, 1, "norm"),
+        ("s1_empty_sk0", 2, 3, 0, False, None, None, "norm"),
+        ("empty_bh0", 0, 4, 64, False, None, None, "norm"),
+        ("single_sk1_causal0", 1, 4, 1, True, 0, None, "norm"),
+        ("empty_part_sk3_s16", 1, 3, 3, False, None, 16, "norm"),
+        ("partial_tail_sk17_s16", 1, 4, 17, False, None, 16, "norm"),
+        ("causal_mid_2699", 1, 12, 2699, True, 1800, 8, "norm"),
+        ("causal_int32max", 1, 4, 193, True, 2_147_483_647, 8, "norm"),
+        ("dyn_range", 1, 4, 65, False, None, 4, "range"),
+        ("subnormal_1e-5", 1, 4, 65, False, None, 4, "1e-5"),
+        ("ftz_2e-8", 1, 4, 65, False, None, 4, "2e-8"),
+        ("std50_high_var", 1, 4, 65, False, None, 4, "std50"),
+        ("fp16_65518", 1, 4, 65, False, None, 8, "c65518"),
+        ("fp16_65520_ovf_s1", 1, 4, 65, False, None, 1, "c65520"),
+        ("fp16_65520_ovf_s8", 1, 4, 65, False, None, 8, "c65520"),
+    ]
+    for name, b, h, sk, causal, off, forced_sp, kind in runtime_cases:
+        gb = GraphBuilder()
+        g = gb.build(
+            gb.attention(
+                gb.input("q", (b, h, 1, 32), dtype=DType.FLOAT16),
+                gb.input("k", (b, h, sk, 32), dtype=DType.FLOAT16),
+                gb.input("v", (b, h, sk, 32), dtype=DType.FLOAT16),
+                causal=causal,
+                causal_offset=off,
+                name="attn",
+            )
+        )
+        if kind == "range":
+            in_d = {
+                "q": rng.uniform(1e-4, 1e4, (b, h, 1, 32)).astype(np.float16),
+                "k": rng.uniform(1e-4, 1e4, (b, h, sk, 32)).astype(np.float16),
+                "v": rng.uniform(1e-4, 1e4, (b, h, sk, 32)).astype(np.float16),
+            }
+        elif kind == "1e-5":
+            in_d = {
+                "q": (rng.normal(0.0, 1.0, (b, h, 1, 32)) * 1e-5).astype(np.float16),
+                "k": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 1e-5).astype(np.float16),
+                "v": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 1e-5).astype(np.float16),
+            }
+        elif kind == "2e-8":
+            in_d = {
+                "q": (rng.normal(0.0, 1.0, (b, h, 1, 32)) * 2e-8).astype(np.float16),
+                "k": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 2e-8).astype(np.float16),
+                "v": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 2e-8).astype(np.float16),
+            }
+        elif kind == "std50":
+            in_d = {
+                "q": (rng.normal(0.0, 1.0, (b, h, 1, 32)) * 50.0).astype(np.float16),
+                "k": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 50.0).astype(np.float16),
+                "v": (rng.normal(0.0, 1.0, (b, h, sk, 32)) * 50.0).astype(np.float16),
+            }
+        elif kind == "c65518":
+            in_d = {
+                "q": np.full((b, h, 1, 32), 65518.0, dtype=np.float16),
+                "k": np.full((b, h, sk, 32), 65518.0, dtype=np.float16),
+                "v": np.full((b, h, sk, 32), 65518.0, dtype=np.float16),
+            }
+        elif kind == "c65520":
+            in_d = {
+                "q": np.full((b, h, 1, 32), 65520.0, dtype=np.float16),
+                "k": np.full((b, h, sk, 32), 65520.0, dtype=np.float16),
+                "v": np.full((b, h, sk, 32), 65520.0, dtype=np.float16),
+            }
+        else:
+            in_d = {
+                "q": rng.normal(0.0, 0.5, (b, h, 1, 32)).astype(np.float16),
+                "k": rng.normal(0.0, 0.5, (b, h, sk, 32)).astype(np.float16),
+                "v": rng.normal(0.0, 0.5, (b, h, sk, 32)).astype(np.float16),
+            }
+
+        be = CudaBackend(
+            g,
+            enable_experimental_decode_splitk=True,
+            enable_experimental_fp16_d32_vec=True,
+            decode_splitk_splits=forced_sp,
+        )
+        pl = be.decode_splitk_plans["attn"]
+        assert pl.config.config_id == DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID, name
+        assert be._splitk_fallback_kernels["attn"] is not None, name
+        assert int(be._splitk_kernels["attn"][0].attributes["local_size_bytes"]) == 0
+        if pl.num_splits == 1 or pl.bh == 0:
+            assert be.memory_plan.workspace_bytes == 0
+            assert be.workspace_alloc_count == 0
+            assert be._splitk_kernels["attn"][1] is None
+        else:
+            assert be.workspace_alloc_count == 1
+        py_out = cp.asnumpy(be.run(in_d)["attn"])
+        assert py_out.dtype == np.float16
+        if kind == "c65520":
+            assert not np.all(np.isfinite(py_out)), f"Expected non-finite overflow in {name}"
+        elif kind == "std50":
+            # Known high-variance FP16 rounding limit; must stay finite here or match NaN contract.
+            assert np.all(np.isfinite(py_out))
+        else:
+            ref = _ref_decode_fp64(
+                in_d["q"].astype(np.float32),
+                in_d["k"].astype(np.float32),
+                in_d["v"].astype(np.float32),
+                causal=causal,
+                causal_offset=off,
+            )
+            np.testing.assert_allclose(
+                py_out.astype(np.float32),
+                ref.astype(np.float32),
+                rtol=3e-3,
+                atol=3e-3,
+                err_msg=f"Python mismatch in {name}",
+            )
+
+        if has_cpp:
+            cpp_res = run_cpp_plan(
+                g,
+                in_d,
+                tmp_path / f"i5b_{name}",
+                warmup=1,
+                repeat=3,
+                device_profile=be.device_profile,
+                enable_experimental_decode_splitk=True,
+                enable_experimental_fp16_d32_vec=True,
+                decode_splitk_splits=forced_sp,
+            )
+            assert cpp_res.workspace_bytes == be.memory_plan.workspace_bytes
+            assert cpp_res.workspaces_allocated == (1 if be.memory_plan.workspace_bytes > 0 else 0)
+            cpp_out = cpp_res.outputs["attn"]
+            if kind == "c65520":
+                assert not np.all(np.isfinite(cpp_out)), f"Expected C++ non-finite in {name}"
+            else:
+                np.testing.assert_allclose(
+                    cpp_out.astype(np.float32),
+                    py_out.astype(np.float32),
+                    rtol=3e-3,
+                    atol=3e-3,
+                    err_msg=f"Python/C++ parity mismatch in {name}",
+                )
+
+    # 3. Runtime alignment fallback across offsets 0, 1, 2, 3, 4 on CudaBackend + workspace reuse
+    #    + CUDA Graph capture/replay + coexistence with Candidate A (bh=1).
+    gb_a = GraphBuilder()
+    g_a = gb_a.build(
+        gb_a.attention(
+            gb_a.input("q", (2, 4, 1, 32), dtype=DType.FLOAT16),
+            gb_a.input("k", (2, 4, 521, 32), dtype=DType.FLOAT16),
+            gb_a.input("v", (2, 4, 521, 32), dtype=DType.FLOAT16),
+            causal=True,
+            causal_offset=350,
+            name="attn",
+        )
+    )
+    be_a = CudaBackend(
+        g_a, enable_experimental_decode_splitk=True, enable_experimental_fp16_d32_vec=True
+    )
+    bufs_a = be_a.allocate_buffers()
+    ws_ptr = int(be_a._workspace_pool[0].data.ptr)
+    qh = rng.normal(0.0, 0.5, (2, 4, 1, 32)).astype(np.float16)
+    kh = rng.normal(0.0, 0.5, (2, 4, 521, 32)).astype(np.float16)
+    vh = rng.normal(0.0, 0.5, (2, 4, 521, 32)).astype(np.float16)
+    ref_a = _ref_decode_fp64(
+        qh.astype(np.float32),
+        kh.astype(np.float32),
+        vh.astype(np.float32),
+        causal=True,
+        causal_offset=350,
+    )
+    for q_off, k_off, v_off in [
+        (0, 0, 0),
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 3, 3),
+        (4, 4, 4),
+        (1, 0, 0),
+        (0, 1, 0),
+        (0, 0, 3),
+    ]:
+        qr = cp.empty(qh.size + q_off, dtype=cp.float16)
+        kr = cp.empty(kh.size + k_off, dtype=cp.float16)
+        vr = cp.empty(vh.size + v_off, dtype=cp.float16)
+        qd = qr[q_off:].reshape(qh.shape)
+        kd = kr[k_off:].reshape(kh.shape)
+        vd = vr[v_off:].reshape(vh.shape)
+        qd[...] = cp.asarray(qh)
+        kd[...] = cp.asarray(kh)
+        vd[...] = cp.asarray(vh)
+        out = cp.asnumpy(be_a.run_allocated({"q": qd, "k": kd, "v": vd}, bufs_a)["attn"])
+        np.testing.assert_allclose(
+            out.astype(np.float32), ref_a.astype(np.float32), rtol=3e-3, atol=3e-3
+        )
+    assert be_a.workspace_alloc_count == 1
+    assert int(be_a._workspace_pool[0].data.ptr) == ws_ptr
+
+    # CUDA Graph replay preserves workspace reuse.
+    dev_in_a = be_a.prepare_inputs({"q": qh, "k": kh, "v": vh})
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        be_a.run_allocated(dev_in_a, bufs_a, copy_outputs=False)
+        stream.synchronize()
+        stream.begin_capture()
+        be_a.run_allocated(dev_in_a, bufs_a, copy_outputs=False)
+        cg = stream.end_capture()
+        for _ in range(5):
+            cg.launch(stream)
+    stream.synchronize()
+    assert be_a.workspace_alloc_count == 1
+
+    # Candidate A bh=1 stays untouched when both flags are enabled.
+    gb_bh1 = GraphBuilder()
+    g_bh1 = gb_bh1.build(
+        gb_bh1.attention(
+            gb_bh1.input("q", (1, 1, 1, 32), dtype=DType.FLOAT16),
+            gb_bh1.input("k", (1, 1, 2053, 32), dtype=DType.FLOAT16),
+            gb_bh1.input("v", (1, 1, 2053, 32), dtype=DType.FLOAT16),
+            name="attn",
+        )
+    )
+    be_bh1 = CudaBackend(
+        g_bh1, enable_experimental_decode_splitk=True, enable_experimental_fp16_d32_vec=True
+    )
+    assert (
+        be_bh1.decode_splitk_plans["attn"].config.config_id
+        == "decode_splitk_fp16_in16_d32_w4_bh1_s64_exp"
+    )
+    assert be_bh1.decode_splitk_plans["attn"].num_splits == 64
+    assert be_bh1._splitk_fallback_kernels["attn"] is None
+
+    # 4. Executable-level negative tests for SPLITK_FALLBACK & vec_h4_4k_sw8_w4 guards.
+    if has_cpp:
+        exe = build_cpp_runner()
+        nvrtc = find_nvrtc_library()
+        assert nvrtc is not None
+        prof = DeviceProfile.from_cupy_device()
+        in_z = {
+            "q": np.zeros((2, 4, 1, 32), dtype=np.float16),
+            "k": np.zeros((2, 4, 521, 32), dtype=np.float16),
+            "v": np.zeros((2, 4, 521, 32), dtype=np.float16),
+        }
+        vp = export_execution_plan(
+            g_a,
+            in_z,
+            tmp_path / "neg_vec_base",
+            device_profile=prof,
+            enable_experimental_decode_splitk=True,
+            enable_experimental_fp16_d32_vec=True,
+        )
+        v_lines = vp.read_text(encoding="utf-8").splitlines()
+        sm_idx = next(i for i, ln in enumerate(v_lines) if ln.startswith("SPLITK_META "))
+        fb_idx = next(i for i, ln in enumerate(v_lines) if ln.startswith("SPLITK_FALLBACK "))
+        sm_p = v_lines[sm_idx].split()
+
+        def patch_at(lines: list[str], idx: int, field: int, val: str) -> list[str]:
+            out_l = list(lines)
+            parts = out_l[idx].split()
+            parts[field] = val
+            out_l[idx] = " ".join(parts)
+            return out_l
+
+        neg_vec = [
+            (
+                "missing_fallback",
+                [ln for i, ln in enumerate(v_lines) if i != fb_idx],
+                "requires a valid SPLITK_FALLBACK",
+            ),
+            (
+                "dup_fallback",
+                [*v_lines[: fb_idx + 1], v_lines[fb_idx], *v_lines[fb_idx + 1 :]],
+                "Duplicate SPLITK_FALLBACK",
+            ),
+            (
+                "orphan_fallback",
+                [*v_lines, "SPLITK_FALLBACK ghost some_kernel"],
+                "Orphan SPLITK_FALLBACK",
+            ),
+            (
+                "trailing_junk_fallback",
+                [ln + " EXTRA" if i == fb_idx else ln for i, ln in enumerate(v_lines)],
+                "Unexpected trailing token in SPLITK_FALLBACK",
+            ),
+            (
+                "vec_splits_32",
+                patch_at(v_lines, sm_idx, 5, "32"),
+                "Unsupported split-K num_splits 32",
+            ),
+            (
+                "vec_bh1",
+                patch_at(v_lines, sm_idx, 6, "1"),
+                "requires bh != 1",
+            ),
+            (
+                "vec_d64",
+                patch_at(v_lines, sm_idx, 8, "64"),
+                "requires head_dim=32",
+            ),
+            (
+                "vec_fp32_prec",
+                patch_at(v_lines, sm_idx, 3, "fp32"),
+                "Unsupported split-K precision/io_dtype",
+            ),
+        ]
+        # Non-vec config carrying SPLITK_FALLBACK must be rejected.
+        non_vec_p = export_execution_plan(
+            g_a,
+            in_z,
+            tmp_path / "neg_non_vec",
+            device_profile=prof,
+            enable_experimental_decode_splitk=True,
+            enable_experimental_fp16_d32_vec=False,
+        )
+        nv_lines = non_vec_p.read_text(encoding="utf-8").splitlines()
+        neg_vec.append(
+            (
+                "non_vec_with_fallback",
+                [*nv_lines, f"SPLITK_FALLBACK attn {sm_p[20]}"],
+                "only valid for vectorized d=32",
+            )
+        )
+        for cname, lines, expect_msg in neg_vec:
+            bad = tmp_path / f"tampered_i5b_{cname}.dplan"
+            bad.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [str(exe), str(bad), "--nvrtc", str(nvrtc), "--warmup", "0", "--repeat", "1"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0, f"Expected failure for {cname}"
+            combined = proc.stdout + "\n" + proc.stderr
+            assert expect_msg in combined, f"[{cname}] expected {expect_msg!r} in:\n{combined}"

@@ -1438,6 +1438,7 @@ def select_decode_splitk_plan_for_node(
     device_profile: DeviceProfile | None = None,
     forced_splits: int | None = None,
     experimental_bh1_long_context: bool = False,
+    experimental_fp16_d32_vec: bool = False,
     birth: int = 0,
     death: int = 0,
 ) -> DecodeSplitKPlan:
@@ -1466,6 +1467,24 @@ def select_decode_splitk_plan_for_node(
             d,
             precision=precision_str,
             io_dtype=io_dtype_str,
+            causal=causal,
+            causal_offset=causal_offset,
+            scale_bits=scale_bits,
+            device_profile=device_profile,
+            forced_splits=forced_splits,
+            owner_node_id=node.id,
+            birth=birth,
+            death=death,
+        )
+    if (
+        experimental_fp16_d32_vec
+        and precision_str == "fp16"
+        and io_dtype_str == "float16"
+        and d == 32
+    ):
+        return select_experimental_fp16_d32_vec_plan(
+            bh,
+            sk,
             causal=causal,
             causal_offset=causal_offset,
             scale_bits=scale_bits,
@@ -1910,6 +1929,160 @@ def select_experimental_bh1_decode_splitk_plan(
         valid_k=valid_k,
         num_splits=num_splits,
         grid_partial=(num_splits, bh),
+        block_partial=(cfg.threads_per_block, 1),
+        grid_merge=grid_merge,
+        block_merge=block_merge,
+        workspace=workspace,
+        causal=causal,
+        causal_offset=causal_offset,
+        reason=reason,
+        device_profile=device_profile,
+        arch_performance_validated=False,
+        scale_bits=resolved_scale_bits,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1I-5B: Experimental FP16-in16 d=32 Vectorized Sub-Warp Kernel Entry
+# Strictly separate from DECODE_SPLITK_CONFIG_REGISTRY, Candidate A, and
+# production routing. Remains holdout_validated=False, production_enabled=False.
+# Uses uint2 (8B/lane, 4 keys/warp, subwarp=8) with runtime alignment guard
+# falling back to the existing scalar FP16-in16 d=32 kernel.
+# ---------------------------------------------------------------------------
+
+DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID = "decode_splitk_fp16_in16_d32_vec_h4_4k_sw8_w4_exp"
+
+DECODE_SPLITK_FP16_D32_VEC_CONFIG = DecodeSplitKConfig(
+    config_id=DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID,
+    kernel_family="flash_decoding_splitk_vec_h4_4k_sw8_w4",
+    precision="fp16",
+    io_dtype="float16",
+    accum_dtype="float32",
+    workspace_dtype="float32",
+    head_dim=32,
+    num_warps=4,
+    supported_splits=SUPPORTED_DECODE_SPLITS,
+    min_compute_capability=0,
+    static_smem_bytes=2_176,  # s_m[16]=64 + s_l[16]=64 + s_o[16][32]=2048
+    regs_per_thread=48,
+    local_bytes=0,
+    target_arch="sm_86",
+    tolerance=FP16_IN16_TC_TOLERANCE,
+    evidence_artifacts=(
+        "docs/STAGE1I5_LONG_CONTEXT_OPTIMIZATION.md",
+        "benchmarks/results/stage1i5-inv-b-results.json",
+        "benchmarks/results/stage1i5-ncu.json",
+    ),
+    implemented=True,
+    correctness_validated=True,
+    performance_measured=True,
+    holdout_validated=False,
+    production_enabled=False,
+)
+
+DECODE_SPLITK_VEC_EXPERIMENTAL_REGISTRY: tuple[DecodeSplitKConfig, ...] = (
+    DECODE_SPLITK_FP16_D32_VEC_CONFIG,
+)
+
+
+def select_experimental_fp16_d32_vec_plan(
+    bh: int,
+    sk: int,
+    *,
+    causal: bool = False,
+    causal_offset: int | None = None,
+    scale_bits: int | None = None,
+    device_profile: DeviceProfile | None = None,
+    target_ctas_per_sm: int = DEFAULT_SPLITK_TARGET_CTAS_PER_SM,
+    min_keys_per_split: int = DEFAULT_SPLITK_MIN_KEYS_PER_SPLIT,
+    rounding: SplitRoundingMode = DEFAULT_SPLITK_ROUNDING,
+    max_splits: int = DEFAULT_SPLITK_MAX_SPLITS,
+    forced_splits: int | None = None,
+    owner_node_id: str = "attn",
+    birth: int = 0,
+    death: int = 0,
+) -> DecodeSplitKPlan:
+    """Select the experimental FP16-in16 ``d=32`` ``vec_h4_4k_sw8_w4`` plan (Stage 1I-5B).
+
+    Preserves the calibrated ``B*H >= 2`` split-selection policy, FP32 accumulation and
+    merge workspace, explicit ``causal_offset`` semantics, and ``num_splits=1`` direct
+    output. Keeps ``arch_performance_validated=False`` until an independent holdout passes.
+    """
+
+    import struct
+
+    from ..memory import plan_splitk_decode_workspace
+
+    if isinstance(bh, bool) or not isinstance(bh, int) or bh < 0:
+        raise ValueError(f"bh must be a non-negative integer, got {bh!r}")
+    if bh == 1:
+        raise ValueError(
+            "vec_h4_4k_sw8_w4 experimental selection is scoped to bh != 1 so Candidate A "
+            "single-head selection remains unchanged"
+        )
+    if bh > CUDA_MAX_GRID_Y:
+        raise ValueError(f"bh={bh} exceeds CUDA grid_y limit {CUDA_MAX_GRID_Y}")
+    if isinstance(sk, bool) or not isinstance(sk, int) or sk < 0:
+        raise ValueError(f"sk must be a non-negative integer, got {sk!r}")
+    if target_ctas_per_sm <= 0:
+        raise ValueError(f"target_ctas_per_sm must be positive, got {target_ctas_per_sm}")
+    if min_keys_per_split <= 0:
+        raise ValueError(f"min_keys_per_split must be positive, got {min_keys_per_split}")
+    if isinstance(max_splits, bool) or not isinstance(max_splits, int) or max_splits <= 0:
+        raise ValueError(f"max_splits must be a positive integer, got {max_splits!r}")
+    if causal_offset is not None:
+        if isinstance(causal_offset, bool) or not isinstance(causal_offset, int):
+            raise ValueError("causal_offset must be an integer or None")
+        if causal_offset < 0 or causal_offset > CUDA_INT32_MAX:
+            raise ValueError(f"causal_offset must be in [0, {CUDA_INT32_MAX}]")
+
+    cfg = DECODE_SPLITK_FP16_D32_VEC_CONFIG
+    if device_profile is not None:
+        if device_profile.compute_capability < cfg.min_compute_capability:
+            raise RuntimeError(
+                f"Split-K config {cfg.config_id!r} requires CC >= "
+                f"{cfg.min_compute_capability / 10:.1f}, got {device_profile.arch_name}"
+            )
+        if cfg.static_smem_bytes > device_profile.max_static_smem_per_block:
+            raise RuntimeError(
+                f"Split-K config {cfg.config_id!r} requires {cfg.static_smem_bytes} B static SMEM, "
+                f"exceeding {device_profile.max_static_smem_per_block} B on {device_profile.arch_name}"
+            )
+
+    if bh > 0 and sk > 0 and bh * sk * 32 > CUDA_INT32_MAX:
+        raise OverflowError("Generated CUDA split-K decode kernels require < 2^31 KV elements")
+
+    eff_offset = 0 if causal_offset is None else causal_offset
+    valid_k = min(sk, eff_offset + 1) if causal else sk
+    sm_count = 1 if device_profile is None else device_profile.sm_count
+    num_splits, sel_reason = _choose_num_splits(
+        bh,
+        valid_k,
+        cfg.supported_splits,
+        sm_count,
+        target_ctas_per_sm=target_ctas_per_sm,
+        min_keys_per_split=min_keys_per_split,
+        rounding=rounding,
+        max_splits=max_splits,
+        forced_splits=forced_splits,
+    )
+    reason = f"exp_fp16_d32_vec_h4_4k_sw8_w4;{sel_reason};causal_offset={causal_offset!r}"
+    workspace = plan_splitk_decode_workspace(
+        owner_node_id, bh, num_splits, 32, birth=birth, death=death
+    )
+    if scale_bits is None:
+        resolved_scale_bits = struct.unpack("<i", struct.pack("<f", 1.0 / math.sqrt(32)))[0]
+    else:
+        resolved_scale_bits = scale_bits
+    grid_merge = (bh, 1) if num_splits > 1 and bh > 0 else (0, 0)
+    block_merge = (32, 1) if num_splits > 1 and bh > 0 else (0, 0)
+    return DecodeSplitKPlan(
+        config=cfg,
+        bh=bh,
+        sk=sk,
+        valid_k=valid_k,
+        num_splits=num_splits,
+        grid_partial=(num_splits, bh) if bh > 0 else (0, 0),
         block_partial=(cfg.threads_per_block, 1),
         grid_merge=grid_merge,
         block_merge=block_merge,

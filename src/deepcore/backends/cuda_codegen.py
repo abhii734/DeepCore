@@ -2098,17 +2098,29 @@ def generate_cuda_source(
             if splitk_plans and node.id in splitk_plans:
                 sk_plan = splitk_plans[node.id]
                 fp16_io = sk_plan.config.io_dtype == "float16"
-                src, _pname, _mname = emit_attention_decode_splitk_source(
-                    sk_plan.config.head_dim,
-                    fp16_io=fp16_io,
-                    num_warps=sk_plan.config.num_warps,
-                    causal=sk_plan.causal,
-                    has_causal_offset=sk_plan.causal_offset is not None,
-                    kernel_prefix=cuda_kernel_name(node.id),
-                    include_helpers=(fp16_io and not emitted_splitk_fp16_helpers),
-                )
-                if fp16_io:
+                if is_splitk_fp16_d32_vec_plan(sk_plan):
+                    src, _vpname, _spname, _mname = (
+                        emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source(
+                            num_warps=sk_plan.config.num_warps,
+                            causal=sk_plan.causal,
+                            has_causal_offset=sk_plan.causal_offset is not None,
+                            kernel_prefix=cuda_kernel_name(node.id),
+                            include_helpers=not emitted_splitk_fp16_helpers,
+                        )
+                    )
                     emitted_splitk_fp16_helpers = True
+                else:
+                    src, _pname, _mname = emit_attention_decode_splitk_source(
+                        sk_plan.config.head_dim,
+                        fp16_io=fp16_io,
+                        num_warps=sk_plan.config.num_warps,
+                        causal=sk_plan.causal,
+                        has_causal_offset=sk_plan.causal_offset is not None,
+                        kernel_prefix=cuda_kernel_name(node.id),
+                        include_helpers=(fp16_io and not emitted_splitk_fp16_helpers),
+                    )
+                    if fp16_io:
+                        emitted_splitk_fp16_helpers = True
                 lines.append(src)
             else:
                 lines.extend(_emit_attention_kernel(graph, node, device_profile=device_profile))
@@ -2123,6 +2135,15 @@ def generate_cuda_source(
     return "\n".join(lines)
 
 
+DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID = "decode_splitk_fp16_in16_d32_vec_h4_4k_sw8_w4_exp"
+
+
+def is_splitk_fp16_d32_vec_plan(plan: DecodeSplitKPlan) -> bool:
+    """Return True iff ``plan`` targets the Stage 1I-5B vectorized FP16 ``d=32`` kernel."""
+
+    return plan.config.config_id == DECODE_SPLITK_FP16_D32_VEC_CONFIG_ID
+
+
 def splitk_kernel_names(node_id: str, plan: DecodeSplitKPlan) -> tuple[str, str]:
     """Return ``(partial_kernel_name, merge_kernel_name)`` matching generated CUDA source."""
 
@@ -2131,11 +2152,27 @@ def splitk_kernel_names(node_id: str, plan: DecodeSplitKPlan) -> tuple[str, str]
     tag = "fp16" if fp16_io else "fp32"
     c_tag = "causal" if plan.causal else "full"
     o_tag = "_off" if plan.causal_offset is not None else ""
+    if is_splitk_fp16_d32_vec_plan(plan):
+        part_name = (
+            f"{prefix}_splitk_fp16_d32_vec_h4_4k_sw8_w4_w{plan.config.num_warps}_{c_tag}{o_tag}"
+        )
+        return part_name, f"{prefix}_merge_fp16_d32"
     part_name = (
         f"{prefix}_splitk_{tag}_d{plan.config.head_dim}_w{plan.config.num_warps}_{c_tag}{o_tag}"
     )
     merge_name = f"{prefix}_merge_{tag}_d{plan.config.head_dim}"
     return part_name, merge_name
+
+
+def splitk_fallback_kernel_name(node_id: str, plan: DecodeSplitKPlan) -> str | None:
+    """Return the scalar fallback partial kernel name for vectorized ``d=32`` plans."""
+
+    if not is_splitk_fp16_d32_vec_plan(plan):
+        return None
+    prefix = cuda_kernel_name(node_id)
+    c_tag = "causal" if plan.causal else "full"
+    o_tag = "_off" if plan.causal_offset is not None else ""
+    return f"{prefix}_splitk_fp16_d32_w{plan.config.num_warps}_{c_tag}{o_tag}"
 
 
 def emit_attention_decode_splitk_source(
@@ -2569,3 +2606,219 @@ extern "C" __global__ void {merge_name}(
 }}
 """
     return src, part_name, merge_name
+
+
+def emit_attention_decode_splitk_fp16_d32_vec_h4_4k_sw8_w4_source(
+    *,
+    num_warps: int = 4,
+    causal: bool = False,
+    has_causal_offset: bool = False,
+    kernel_prefix: str = "deepcore_decode",
+    include_helpers: bool = True,
+) -> tuple[str, str, str, str]:
+    """Emit experimental Stage 1I-5B FP16-in16 ``d=32`` ``vec_h4_4k_sw8_w4`` kernel.
+
+    Uses ``subwarp=8`` (4 keys/warp, 4 halfs/lane, ``uint2`` 8B/lane = 256B/warp) with
+    FP32 accumulation, uniform ``j_base`` loop so ``__shfl_xor_sync`` never diverges on
+    partial tail groups, explicit ``any_nan`` propagation, and defense-in-depth 8-byte
+    alignment + stride guards. Also emits the unmodified scalar ``d=32`` kernel as the
+    alignment fallback and reuses the unmodified FP32 ``d=32`` merge kernel.
+    """
+
+    if num_warps != 4:
+        raise ValueError(f"vec_h4_4k_sw8_w4 requires num_warps=4, got {num_warps}")
+
+    subwarp = 8
+    g_per_warp = 32 // subwarp  # 4 keys/warp
+    c_per_lane = 32 // subwarp  # 4 halfs/lane (uint2 = 8B/lane)
+    total_slots = num_warps * g_per_warp  # 16
+    c_tag = "causal" if causal else "full"
+    o_tag = "_off" if has_causal_offset else ""
+    vec_part_name = f"{kernel_prefix}_splitk_fp16_d32_vec_h4_4k_sw8_w4_w{num_warps}_{c_tag}{o_tag}"
+    off_param = ", int causal_offset" if has_causal_offset else ""
+
+    if causal and has_causal_offset:
+        valid_k_expr = (
+            "static_cast<int>(((static_cast<long long>(causal_offset) + 1LL) < "
+            "static_cast<long long>(sk)) ? (static_cast<long long>(causal_offset) + 1LL) : "
+            "static_cast<long long>(sk))"
+        )
+    elif causal:
+        valid_k_expr = "(1 < sk) ? 1 : sk"
+    else:
+        valid_k_expr = "sk"
+
+    scalar_src, scalar_part_name, merge_name = emit_attention_decode_splitk_source(
+        32,
+        fp16_io=True,
+        num_warps=num_warps,
+        causal=causal,
+        has_causal_offset=has_causal_offset,
+        kernel_prefix=kernel_prefix,
+        include_helpers=include_helpers,
+    )
+
+    vec_src = f"""
+extern "C" __global__ void {vec_part_name}(
+    const unsigned short* Q, const unsigned short* K, const unsigned short* V, unsigned short* O,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int bh, int sk, int scale_bits, int num_splits{off_param}) {{
+  const int split_idx = blockIdx.x;
+  const int bh_idx = blockIdx.y;
+  if (bh_idx >= bh || split_idx >= num_splits) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane / {subwarp};
+  const int sub_lane = lane & {subwarp - 1};
+  const int d_base = sub_lane * {c_per_lane};
+  const int slot = warp_id * {g_per_warp} + group_id;
+  const float scale = __int_as_float(scale_bits);
+  const int valid_k = {valid_k_expr};
+
+  if (valid_k <= 0) {{
+    if (warp_id == 0) {{
+      if (num_splits == 1) {{
+        O[static_cast<size_t>(bh_idx) * 32 + lane] = 0u;
+      }} else {{
+        const int p_idx = bh_idx * num_splits + split_idx;
+        if (lane == 0) {{
+          partial_m[p_idx] = __int_as_float(0xff800000);
+          partial_l[p_idx] = 0.0f;
+        }}
+        partial_o[static_cast<size_t>(p_idx) * 32 + lane] = 0.0f;
+      }}
+    }}
+    return;
+  }}
+
+  const int chunk = (valid_k + num_splits - 1) / num_splits;
+  const int k_begin = split_idx * chunk;
+  int k_end = k_begin + chunk;
+  if (k_end > valid_k) k_end = valid_k;
+
+  if (k_begin >= k_end) {{
+    if (num_splits > 1 && warp_id == 0) {{
+      const int p_idx = bh_idx * num_splits + split_idx;
+      if (lane == 0) {{
+        partial_m[p_idx] = __int_as_float(0xff800000);
+        partial_l[p_idx] = 0.0f;
+      }}
+      partial_o[static_cast<size_t>(p_idx) * 32 + lane] = 0.0f;
+    }}
+    return;
+  }}
+
+  const size_t kv_off = static_cast<size_t>(bh_idx) * static_cast<size_t>(sk) * 32;
+  const unsigned short* Qp = Q + static_cast<size_t>(bh_idx) * 32;
+  float q_reg[{c_per_lane}];
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) q_reg[c] = _dc_dec_h2f(Qp[d_base + c]);
+
+  // Defense-in-depth 8-byte alignment & row-stride guards for uint2 loads (d=32 => 64B row stride).
+  const bool row_stride_ok = ((32u * sizeof(unsigned short)) & 7u) == 0u;
+  const bool k_vec = row_stride_ok && ((reinterpret_cast<unsigned long long>(K + kv_off) & 7ULL) == 0ULL);
+  const bool v_vec = row_stride_ok && ((reinterpret_cast<unsigned long long>(V + kv_off) & 7ULL) == 0ULL);
+
+  float m_g = __int_as_float(0xff800000);
+  float l_g = 0.0f;
+  float o_g[{c_per_lane}];
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) o_g[c] = 0.0f;
+
+  // Uniform j_base loop: every lane participates in __shfl_xor_sync unconditionally.
+  for (int j_base = k_begin + warp_id * {g_per_warp}; j_base < k_end; j_base += {num_warps * g_per_warp}) {{
+    const int j = j_base + group_id;
+    const bool active = (j < k_end);
+    float dot = 0.0f;
+    if (active) {{
+      const unsigned short* kp = K + kv_off + static_cast<size_t>(j) * 32 + d_base;
+      if (k_vec) {{
+        const uint2 raw = *reinterpret_cast<const uint2*>(kp);
+        dot = q_reg[0] * _dc_dec_h2f(static_cast<unsigned short>(raw.x & 0xffffu))
+            + q_reg[1] * _dc_dec_h2f(static_cast<unsigned short>(raw.x >> 16))
+            + q_reg[2] * _dc_dec_h2f(static_cast<unsigned short>(raw.y & 0xffffu))
+            + q_reg[3] * _dc_dec_h2f(static_cast<unsigned short>(raw.y >> 16));
+      }} else {{
+        #pragma unroll
+        for (int c = 0; c < {c_per_lane}; ++c) dot += q_reg[c] * _dc_dec_h2f(kp[c]);
+      }}
+    }}
+    dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+    if (active) {{
+      const float s = dot * scale;
+      const float m_new = fmaxf(m_g, s);
+      const float alpha = (l_g > 0.0f) ? expf(m_g - m_new) : 0.0f;
+      const float p = expf(s - m_new);
+      l_g = l_g * alpha + p;
+      m_g = m_new;
+      const unsigned short* vp = V + kv_off + static_cast<size_t>(j) * 32 + d_base;
+      if (v_vec) {{
+        const uint2 raw = *reinterpret_cast<const uint2*>(vp);
+        o_g[0] = o_g[0] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.x & 0xffffu));
+        o_g[1] = o_g[1] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.x >> 16));
+        o_g[2] = o_g[2] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.y & 0xffffu));
+        o_g[3] = o_g[3] * alpha + p * _dc_dec_h2f(static_cast<unsigned short>(raw.y >> 16));
+      }} else {{
+        #pragma unroll
+        for (int c = 0; c < {c_per_lane}; ++c) o_g[c] = o_g[c] * alpha + p * _dc_dec_h2f(vp[c]);
+      }}
+    }}
+  }}
+
+  __shared__ float s_m[{total_slots}];
+  __shared__ float s_l[{total_slots}];
+  __shared__ float s_o[{total_slots}][32];
+  if (sub_lane == 0) {{
+    s_m[slot] = m_g;
+    s_l[slot] = l_g;
+  }}
+  #pragma unroll
+  for (int c = 0; c < {c_per_lane}; ++c) s_o[slot][d_base + c] = o_g[c];
+  __syncthreads();
+
+  if (warp_id == 0) {{
+    float g_m = __int_as_float(0xff800000);
+    bool any_nan = false;
+    #pragma unroll
+    for (int w = 0; w < {total_slots}; ++w) {{
+      if (isnan(s_l[w]) || isnan(s_m[w])) {{
+        any_nan = true;
+      }} else if (s_l[w] > 0.0f) {{
+        g_m = fmaxf(g_m, s_m[w]);
+      }}
+    }}
+    float g_l = 0.0f;
+    float alphas[{total_slots}];
+    #pragma unroll
+    for (int w = 0; w < {total_slots}; ++w) {{
+      const float a = (!any_nan && s_l[w] > 0.0f && isfinite(g_m)) ? expf(s_m[w] - g_m) : 0.0f;
+      alphas[w] = a;
+      g_l += a * s_l[w];
+    }}
+    if (any_nan) {{
+      g_m = __int_as_float(0x7fc00000);
+      g_l = __int_as_float(0x7fc00000);
+    }}
+    float acc = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < {total_slots}; ++w) acc += alphas[w] * s_o[w][lane];
+    if (num_splits == 1) {{
+      const float inv_l = any_nan ? __int_as_float(0x7fc00000) : ((g_l > 0.0f) ? (1.0f / g_l) : 0.0f);
+      O[static_cast<size_t>(bh_idx) * 32 + lane] = _dc_dec_f2h(acc * inv_l);
+    }} else {{
+      const int p_idx = bh_idx * num_splits + split_idx;
+      if (lane == 0) {{
+        partial_m[p_idx] = g_m;
+        partial_l[p_idx] = g_l;
+      }}
+      partial_o[static_cast<size_t>(p_idx) * 32 + lane] = acc;
+    }}
+  }}
+}}
+"""
+    return scalar_src + "\n" + vec_src, vec_part_name, scalar_part_name, merge_name

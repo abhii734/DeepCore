@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "stage": "1I-5B",
+  "clock_control": "none",
+  "cache_control": "none",
+  "metrics": [
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+    "dram__bytes_read.sum",
+    "dram__bytes_write.sum",
+    "launch__registers_per_thread",
+    "launch__shared_mem_per_block_static",
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    "sm__issue_active.avg.pct_of_peak_sustained_active",
+    "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+    "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+    "launch__local_mem_per_thread"
+  ],
+  "targets": {
+    "vec_4051_aligned": [
+      {
+        "kernel": "deepcore_attn_splitk_fp16_d32_vec_h4_4k_sw8_w4_w4_full",
+        "grid": "(16, 8, 1)",
+        "block": "(128, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "41,69,472",
+          "dram__bytes_write.sum": "3,65,696",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "85.96",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "18,384",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,21,418",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "48",
+          "launch__shared_mem_per_block_static": "2,176",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "21.97",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "63.85"
+        }
+      },
+      {
+        "kernel": "deepcore_attn_merge_fp16_d32",
+        "grid": "(8, 1, 1)",
+        "block": "(32, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "25,856",
+          "dram__bytes_write.sum": "16,512",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "7.50",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "640",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,024",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "36",
+          "launch__shared_mem_per_block_static": "0",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "2.76",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "2.08"
+        }
+      }
+    ],
+    "scalar_4051_aligned": [
+      {
+        "kernel": "deepcore_attn_splitk_fp16_d32_w4_full",
+        "grid": "(16, 8, 1)",
+        "block": "(128, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "47,01,184",
+          "dram__bytes_write.sum": "6,87,360",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "79.54",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "65,328",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,30,656",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "33",
+          "launch__shared_mem_per_block_static": "544",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "32.70",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "64.10"
+        }
+      },
+      {
+        "kernel": "deepcore_attn_merge_fp16_d32",
+        "grid": "(8, 1, 1)",
+        "block": "(32, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "25,856",
+          "dram__bytes_write.sum": "0",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "4.93",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "640",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,024",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "36",
+          "launch__shared_mem_per_block_static": "0",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "2.99",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "2.08"
+        }
+      }
+    ],
+    "vec_4051_misaligned_k1": [
+      {
+        "kernel": "deepcore_attn_splitk_fp16_d32_w4_full",
+        "grid": "(16, 8, 1)",
+        "block": "(128, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "41,65,376",
+          "dram__bytes_write.sum": "4,43,264",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "75.51",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "65,328",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,58,198",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "33",
+          "launch__shared_mem_per_block_static": "544",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "36.17",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "64.59"
+        }
+      },
+      {
+        "kernel": "deepcore_attn_merge_fp16_d32",
+        "grid": "(8, 1, 1)",
+        "block": "(32, 1, 1)",
+        "metrics": {
+          "dram__bytes_read.sum": "25,728",
+          "dram__bytes_write.sum": "11,392",
+          "dram__throughput.avg.pct_of_peak_sustained_elapsed": "6.57",
+          "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "640",
+          "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "1,024",
+          "launch__local_mem_per_thread": "n/a",
+          "launch__registers_per_thread": "36",
+          "launch__shared_mem_per_block_static": "0",
+          "sm__issue_active.avg.pct_of_peak_sustained_active": "2.79",
+          "sm__warps_active.avg.pct_of_peak_sustained_active": "2.08"
+        }
+      }
+    ]
+  }
+}

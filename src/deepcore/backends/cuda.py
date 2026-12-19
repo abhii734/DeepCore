@@ -25,6 +25,7 @@ from .cuda_codegen import (
     cuda_kernel_name,
     generate_cuda_source,
     matmul_launch_dims,
+    splitk_fallback_kernel_name,
     splitk_kernel_names,
 )
 
@@ -55,13 +56,20 @@ class CudaBackend:
         *,
         matmul_mode: str = "cublas",
         enable_experimental_decode_splitk: bool = False,
+        enable_experimental_fp16_d32_vec: bool = False,
         decode_splitk_splits: int | None = None,
         workspace_pool: dict[int, Any] | None = None,
     ) -> None:
+        if enable_experimental_fp16_d32_vec and not enable_experimental_decode_splitk:
+            raise ValueError(
+                "enable_experimental_fp16_d32_vec=True requires "
+                "enable_experimental_decode_splitk=True"
+            )
         self.cp = _load_cupy()
         self.graph = graph
         self.matmul_mode = matmul_mode
         self.enable_experimental_decode_splitk = enable_experimental_decode_splitk
+        self.enable_experimental_fp16_d32_vec = enable_experimental_fp16_d32_vec
         self.device_profile: DeviceProfile = DeviceProfile.from_cupy_device()
         self.decode_splitk_plans: dict[str, DecodeSplitKPlan] = {}
         for index, node in enumerate(graph.nodes):
@@ -79,6 +87,7 @@ class CudaBackend:
                     device_profile=self.device_profile,
                     forced_splits=decode_splitk_splits,
                     experimental_bh1_long_context=enable_experimental_decode_splitk,
+                    experimental_fp16_d32_vec=enable_experimental_fp16_d32_vec,
                     birth=index,
                     death=index,
                 )
@@ -104,6 +113,7 @@ class CudaBackend:
         self._constants: dict[str, Any] = {}
         self._kernels: dict[str, Any] = {}
         self._splitk_kernels: dict[str, tuple[Any, Any | None]] = {}
+        self._splitk_fallback_kernels: dict[str, Any | None] = {}
         self._splitk_ws_views: dict[str, tuple[Any, Any, Any]] = {}
         self._workspace_pool: dict[int, Any] = {} if workspace_pool is None else workspace_pool
         self.workspace_alloc_count: int = 0
@@ -132,6 +142,10 @@ class CudaBackend:
                         else None
                     )
                     self._splitk_kernels[node.id] = (fn_part, fn_merge)
+                    fb_name = splitk_fallback_kernel_name(node.id, sk_plan)
+                    self._splitk_fallback_kernels[node.id] = (
+                        self._module.get_function(fb_name) if fb_name is not None else None
+                    )
                     self._kernels[node.id] = fn_part
                 else:
                     self._kernels[node.id] = self._module.get_function(cuda_kernel_name(node.id))
@@ -285,6 +299,12 @@ class CudaBackend:
                 if sk_plan.bh == 0:
                     return out
                 fn_part, fn_merge = self._splitk_kernels[node.id]
+                fn_fallback = self._splitk_fallback_kernels.get(node.id)
+                if fn_fallback is not None:
+                    aligned_u2 = ((int(q.data.ptr) | int(k.data.ptr) | int(v.data.ptr)) & 7) == 0
+                    launch_part = fn_part if aligned_u2 else fn_fallback
+                else:
+                    launch_part = fn_part
                 po, pm, pl = self._splitk_ws_views[node.id]
                 if sk_plan.causal_offset is None:
                     part_args: tuple[Any, ...] = (
@@ -315,7 +335,7 @@ class CudaBackend:
                         np.int32(sk_plan.num_splits),
                         np.int32(sk_plan.causal_offset),
                     )
-                fn_part(sk_plan.grid_partial, sk_plan.block_partial, part_args)
+                launch_part(sk_plan.grid_partial, sk_plan.block_partial, part_args)
                 if sk_plan.num_splits > 1 and fn_merge is not None:
                     fn_merge(
                         sk_plan.grid_merge,

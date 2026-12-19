@@ -312,6 +312,7 @@ struct Plan {
   std::vector<TensorBlobSpec> inputs;
   std::unordered_map<std::string, OpMetaSpec> op_meta;
   std::unordered_map<std::string, SplitKMetaSpec> splitk_meta;
+  std::unordered_map<std::string, std::string> splitk_fallback;
   std::vector<OpSpec> ops;
   std::vector<OutputSpec> outputs;
 };
@@ -543,7 +544,36 @@ void validate_plan_structure(const Plan& plan) {
         (sm.config_id == "decode_splitk_fp16_in16_d32_w4_bh1_s64_exp" ||
          sm.config_id == "decode_splitk_fp16_in16_d64_w4_bh1_s64_exp" ||
          sm.config_id == "decode_splitk_fp16_in16_d128_w4_bh1_s64_exp");
+    const bool is_vec_d32_cfg =
+        (sm.config_id == "decode_splitk_fp16_in16_d32_vec_h4_4k_sw8_w4_exp");
     const bool is_bh1_exp_cfg = is_bh1_fp32_cfg || is_bh1_fp16_cfg;
+    if (is_vec_d32_cfg) {
+      if (!ok_fp16) {
+        throw std::runtime_error(
+            "Experimental vectorized d=32 split-K config '" + sm.config_id +
+            "' requires ('fp16', 'float16')");
+      }
+      if (sm.head_dim != 32) {
+        throw std::runtime_error(
+            "Experimental vectorized d=32 split-K config '" + sm.config_id +
+            "' requires head_dim=32, got " + std::to_string(sm.head_dim));
+      }
+      if (sm.bh == 1) {
+        throw std::runtime_error(
+            "Experimental vectorized d=32 split-K config '" + sm.config_id +
+            "' requires bh != 1 (Candidate A owns bh == 1)");
+      }
+      auto fbit = plan.splitk_fallback.find(sm.node_id);
+      if (fbit == plan.splitk_fallback.end() || !is_valid_identifier(fbit->second)) {
+        throw std::runtime_error(
+            "Experimental vectorized d=32 split-K config '" + sm.config_id +
+            "' requires a valid SPLITK_FALLBACK directive for '" + sm.node_id + "'");
+      }
+    } else if (plan.splitk_fallback.count(sm.node_id)) {
+      throw std::runtime_error(
+          "SPLITK_FALLBACK is only valid for vectorized d=32 config, not '" +
+          sm.config_id + "' on '" + sm.node_id + "'");
+    }
     if (is_bh1_exp_cfg && sm.bh != 1) {
       throw std::runtime_error(
           "Experimental single-head split-K config '" + sm.config_id +
@@ -735,6 +765,21 @@ void validate_plan_structure(const Plan& plan) {
     }
   }
 
+  for (const auto& kv : plan.splitk_fallback) {
+    auto oit = ops_by_id.find(kv.first);
+    if (oit == ops_by_id.end()) {
+      throw std::runtime_error("Orphan SPLITK_FALLBACK references unknown OP '" + kv.first + "'");
+    }
+    if (oit->second->kind != "attention_splitk" || plan.splitk_meta.count(kv.first) == 0) {
+      throw std::runtime_error(
+          "SPLITK_FALLBACK for '" + kv.first + "' requires an attention_splitk OP with SPLITK_META");
+    }
+    if (!is_valid_identifier(kv.second)) {
+      throw std::runtime_error(
+          "Invalid fallback kernel identifier in SPLITK_FALLBACK for '" + kv.first + "'");
+    }
+  }
+
   for (const auto& op : plan.ops) {
     if (op.kind == "attention_splitk" && plan.splitk_meta.count(op.node_id) == 0) {
       throw std::runtime_error(
@@ -805,6 +850,20 @@ Plan parse_plan(const std::string& plan_path) {
       sm.merge_grid_x = static_cast<unsigned int>(mgx);
       sm.merge_block_x = static_cast<unsigned int>(mbx);
       plan.splitk_meta[sm.node_id] = std::move(sm);
+    } else if (tag == "SPLITK_FALLBACK") {
+      std::string node_id;
+      std::string fb_kernel;
+      if (!(iss >> node_id >> fb_kernel)) {
+        throw std::runtime_error("Malformed SPLITK_FALLBACK record: " + line);
+      }
+      std::string extra;
+      if (iss >> extra) {
+        throw std::runtime_error("Unexpected trailing token in SPLITK_FALLBACK record: " + extra);
+      }
+      if (plan.splitk_fallback.count(node_id)) {
+        throw std::runtime_error("Duplicate SPLITK_FALLBACK record for node '" + node_id + "'");
+      }
+      plan.splitk_fallback[node_id] = std::move(fb_kernel);
     } else if (tag == "CONSTANT") {
       TensorBlobSpec c{};
       std::int64_t nbytes = -1;
@@ -1043,6 +1102,15 @@ int main(int argc, char** argv) {
           functions[mname] = mfn;
         }
       }
+      auto fbit = plan.splitk_fallback.find(op.node_id);
+      if (fbit != plan.splitk_fallback.end()) {
+        const std::string& fbname = fbit->second;
+        if (functions.find(fbname) == functions.end()) {
+          CUfunction fbfn = nullptr;
+          check_cu(api.cuModuleGetFunction(&fbfn, module, fbname.c_str()), "cuModuleGetFunction(fallback)");
+          functions[fbname] = fbfn;
+        }
+      }
     }
 
     std::unordered_map<int, CUdeviceptr> pool_buffers;
@@ -1124,6 +1192,13 @@ int main(int argc, char** argv) {
           params.reserve(ptrs.size() + scalars.size());
           for (auto& p : ptrs) params.push_back(&p);
           for (auto& s : scalars) params.push_back(&s);
+          auto fbit = plan.splitk_fallback.find(op.node_id);
+          if (fbit != plan.splitk_fallback.end() && sm.bh > 0) {
+            const bool aligned_u2 = (((ptrs[0] | ptrs[1] | ptrs[2]) & 7ull) == 0ull);
+            if (!aligned_u2) {
+              fn = functions.at(fbit->second);
+            }
+          }
           check_cu(
               api.cuLaunchKernel(
                   fn, op.grid_x, op.grid_y, 1, op.block_x, op.block_y, 1,
